@@ -70,6 +70,23 @@ node bridge.js
 node bridge.js /path/to/project
 ```
 
+### 4. 桌面端应用（Electron GUI — Windows `.exe`）
+
+Bridge 现已提供基于 Electron 的多实例桌面端 GUI：
+
+- **多实例管理**：支持添加多个文件夹（不同文件夹或同一文件夹均可）——每个实例都会自动分配独立的本地端口、认证令牌和 Cloudflare 隧道。
+- **自动恢复与链接变更提醒**：重新打开应用时自动恢复上次运行中的实例；若临时 Cloudflare Quick Tunnel 链接重新生成，会弹窗提示并支持一键复制新链接。
+- **独立回滚历史与日志视图**：按实例查看文件修改历史与实时回滚、过滤查看服务器/隧道日志，并在界面中直接审批（Approve/Deny）受保护操作。
+- **全局设置**：支持设置默认审批模式（`default`、`auto`、`review`、`turbo`）、起始端口、健康检查间隔及日志保留行数。
+
+在本地启动 GUI 或打包 Windows `.exe`（输出至 `dist/`）：
+
+```bash
+npm install
+npm run gui
+npm run build:win
+```
+
 ---
 
 ## 通用 MCP 连接

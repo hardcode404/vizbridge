@@ -70,7 +70,24 @@ Or pass a specific project directory directly:
 node bridge.js /path/to/project
 ```
 
-### 4. Docker Sandbox (Optional)
+### 4. Desktop App (Electron GUI — Windows `.exe`)
+
+Bridge also includes a multi-instance Desktop GUI built with Electron:
+
+- **Multi-Instance Manager:** Add multiple folders (different or the same folder) — each instance automatically gets its own local port, auth token, and Cloudflare tunnel.
+- **Auto-Resume & Link Regeneration Notice:** Active instances automatically restart when you reopen the app, and a popup notifies you if a temporary Cloudflare Quick Tunnel URL was regenerated.
+- **Per-Instance Rollback History & Logs:** View file change history, revert live edits, inspect server/tunnel logs, and approve/deny guarded actions from the UI.
+- **Global Settings:** Configure your default approval mode (`default`, `auto`, `review`, `turbo`), starting port, health check interval, and log retention.
+
+Run the GUI in development or build the Windows `.exe` (`dist/Bridge Setup 1.2.1.exe` and portable `dist/Bridge 1.2.1.exe`):
+
+```bash
+npm install
+npm run gui
+npm run build:win
+```
+
+### 5. Docker Sandbox (Optional)
 
 Use Docker Engine / Docker Desktop (Linux containers) and Docker Compose v2 to keep shell execution off your host. From a source checkout:
 

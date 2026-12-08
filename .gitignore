@@ -32,6 +32,6 @@ desktop.ini
 GROWTH_STRATEGY.md
 *.local.md
 
-# Local tooling & rendered video output (large files)
+# Local tooling
 .claude/
-bridge-video/out/
+dist/

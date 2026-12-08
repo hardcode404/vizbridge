@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
+  <title>Bridge — Multi-Instance MCP Manager</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <div class="brand">
+            <div class="brand-mark">B</div>
+            <div>
+              <div class="brand-title">BRIDGE</div>
+              <div class="brand-sub">MCP Workspace Manager</div>
+            </div>
+          </div>
+          <button id="btnOpenSettings" class="btn btn-ghost btn-sm" title="Global Settings">⚙ Settings</button>
+        </div>
+        <button id="btnAddFolder" class="btn btn-primary btn-full">
+          <span>+ Add Folder</span>
+        </button>
+      </div>
+
+      <div class="sidebar-section-label">
+        <span>INSTANCES</span>
+        <span id="instanceCount" class="count-pill">0</span>
+      </div>
+
+      <div id="instanceList" class="instance-list"></div>
+
+      <div id="globalStatusBar" class="global-status hidden"></div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-content">
+      <!-- Empty State -->
+      <div id="emptyState" class="empty-state">
+        <div class="empty-card">
+          <div class="empty-icon">⚡</div>
+          <h2>No Bridge Instances Yet</h2>
+          <p>
+            Add any local project folder (even the same folder multiple times).
+            Bridge will automatically assign a free port, generate an auth token,
+            and launch a Cloudflare tunnel for your AI web client.
+          </p>
+          <button id="btnEmptyAdd" class="btn btn-primary btn-lg">+ Select Project Folder</button>
+        </div>
+      </div>
+
+      <!-- Active Instance View -->
+      <div id="instanceView" class="instance-view hidden">
+        <!-- Header -->
+        <header class="view-header">
+          <div class="view-title-block">
+            <div class="title-row">
+              <h1 id="viewName">Project</h1>
+              <span id="serverBadge" class="status-badge">Server: stopped</span>
+              <span id="tunnelBadge" class="status-badge">Tunnel: stopped</span>
+            </div>
+            <div class="path-row">
+              <code id="viewPath" class="folder-path"></code>
+              <button id="btnOpenFolder" class="btn btn-ghost btn-xs" title="Open in Explorer">Open Folder</button>
+            </div>
+          </div>
+
+          <div class="header-actions">
+            <button id="btnToggleRun" class="btn btn-secondary">Stop</button>
+            <button id="btnRestartTunnel" class="btn btn-secondary" title="Generate a fresh Cloudflare URL">New Tunnel Link</button>
+            <button id="btnCopyHeader" class="btn btn-primary">Copy MCP URL</button>
+            <button id="btnDeleteHeader" class="btn btn-danger-outline">Delete</button>
+          </div>
+        </header>
+
+        <!-- Pending Approvals Banner -->
+        <div id="approvalBanner" class="approval-banner hidden"></div>
+
+        <!-- Connection Card -->
+        <section class="connection-card">
+          <div class="conn-main">
+            <div class="conn-label">MCP ENDPOINT URL (PASTE IN CLAUDE / CHATGPT / GEMINI / DEEPSEEK)</div>
+            <div class="url-box">
+              <input id="mcpUrlInput" type="text" readonly placeholder="Waiting for Cloudflare tunnel URL..." />
+              <button id="btnCopyUrlBox" class="btn btn-primary btn-sm">Copy</button>
+            </div>
+          </div>
+
+          <div class="conn-meta">
+            <div class="meta-item">
+              <span class="meta-label">Local Port</span>
+              <code id="metaPort" class="meta-value">—</code>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Auth Token</span>
+              <div class="token-row">
+                <code id="metaToken" class="meta-value">••••••••</code>
+                <button id="btnToggleToken" class="btn btn-ghost btn-xs">Show</button>
+              </div>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Approval Mode</span>
+              <select id="approvalModeSelect" class="select-input">
+                <option value="default">Default (Ask deletes/risky)</option>
+                <option value="auto">Auto (Ask if not undoable)</option>
+                <option value="review">Review (Ask every edit)</option>
+                <option value="turbo">Turbo (Auto-approve all)</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tabs -->
+        <div class="tabs-bar">
+          <button class="tab-btn active" data-tab="rollback">
+            Rollback History <span id="tabBadgeRollback" class="tab-badge">0</span>
+          </button>
+          <button class="tab-btn" data-tab="logs">
+            Logs <span id="tabBadgeLogs" class="tab-badge">0</span>
+          </button>
+          <button class="tab-btn" data-tab="commands">
+            Commands <span id="tabBadgeCommands" class="tab-badge">0</span>
+          </button>
+        </div>
+
+        <!-- Tab: Rollback History -->
+        <section id="tab-rollback" class="tab-panel active">
+          <div class="panel-subheader">
+            <div>
+              <strong>Live Session Snapshots</strong>
+              <span class="muted">Revert AI file edits while this instance is running</span>
+            </div>
+          </div>
+          <div id="liveFilesList" class="list-container"></div>
+
+          <div class="panel-subheader" style="margin-top: 18px;">
+            <div>
+              <strong>Saved Change History</strong>
+              <span class="muted">Persisted across app restarts for this instance</span>
+            </div>
+          </div>
+          <div id="historyList" class="list-container"></div>
+        </section>
+
+        <!-- Tab: Logs -->
+        <section id="tab-logs" class="tab-panel">
+          <div class="logs-toolbar">
+            <div class="filter-group">
+              <button class="filter-btn active" data-filter="all">All</button>
+              <button class="filter-btn" data-filter="server">Server</button>
+              <button class="filter-btn" data-filter="tunnel">Tunnel</button>
+              <button class="filter-btn" data-filter="error">Errors</button>
+            </div>
+            <div class="logs-actions">
+              <label class="checkbox-label">
+                <input id="chkAutoScroll" type="checkbox" checked /> Auto-scroll
+              </label>
+              <button id="btnClearLogs" class="btn btn-ghost btn-xs">Clear Logs</button>
+            </div>
+          </div>
+          <div id="logsContainer" class="logs-container"></div>
+        </section>
+
+        <!-- Tab: Commands -->
+        <section id="tab-commands" class="tab-panel">
+          <div id="commandsList" class="list-container"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: Delete Confirmation -->
+  <div id="deleteModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Delete Instance?</h3>
+      </div>
+      <div class="modal-body">
+        <p>Are you sure you want to delete <strong id="deleteTargetName"></strong>?</p>
+        <p class="muted" id="deleteTargetPath" style="word-break: break-all; margin-top: 6px;"></p>
+        <p class="warn-text">This will stop its MCP server, close its Cloudflare tunnel, and remove its saved rollback history.</p>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelDelete" class="btn btn-secondary">Cancel</button>
+        <button id="btnConfirmDelete" class="btn btn-danger">Delete Instance</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Rollback Confirmation -->
+  <div id="revertModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Rollback File?</h3>
+      </div>
+      <div class="modal-body">
+        <p>Restore <code id="revertTargetPath"></code> to its previous snapshot?</p>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelRevert" class="btn btn-secondary">Cancel</button>
+        <button id="btnConfirmRevert" class="btn btn-primary">Yes, Rollback</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Tunnel Link Regenerated -->
+  <div id="regenModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>New Cloudflare Link Regenerated</h3>
+      </div>
+      <div class="modal-body">
+        <p>
+          After restarting Bridge, Cloudflare Quick Tunnel generated a new public URL
+          because the previous temporary link expired. Update your AI client with the new link below:
+        </p>
+        <div id="regenList" class="regen-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCloseRegen" class="btn btn-primary">Confirm &amp; Continue</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Global Settings -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>Bridge Settings</h3>
+      </div>
+      <div class="modal-body settings-form">
+        <div class="form-row">
+          <label for="setDefaultMode">Default Approval Mode (for new instances)</label>
+          <select id="setDefaultMode" class="select-input">
+            <option value="default">Default (Ask deletes/risky)</option>
+            <option value="auto">Auto (Ask if not undoable)</option>
+            <option value="review">Review (Ask every edit)</option>
+            <option value="turbo">Turbo (Auto-approve all)</option>
+          </select>
+          <label class="checkbox-label" style="margin-top: 4px;">
+            <input id="chkApplyModeExisting" type="checkbox" /> Also apply this mode to all existing instances
+          </label>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-row">
+            <label for="setBasePort">Starting Local Port</label>
+            <input id="setBasePort" type="number" min="1024" max="65000" class="text-input" />
+          </div>
+          <div class="form-row">
+            <label for="setHealthInterval">Tunnel Health Check (sec, 0=off)</label>
+            <input id="setHealthInterval" type="number" min="0" max="3600" class="text-input" />
+          </div>
+          <div class="form-row">
+            <label for="setMaxLogs">Max Log Lines per Instance</label>
+            <input id="setMaxLogs" type="number" min="50" max="5000" class="text-input" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="checkbox-label">
+            <input id="chkAutoResume" type="checkbox" /> Automatically resume active instances on app launch
+          </label>
+          <label class="checkbox-label">
+            <input id="chkNotifyRegen" type="checkbox" /> Show popup when Cloudflare link regenerates on startup
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelSettings" class="btn btn-secondary">Cancel</button>
+        <button id="btnSaveSettings" class="btn btn-primary">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

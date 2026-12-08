@@ -2,7 +2,7 @@
   "name": "@markmayandi/bridge",
   "version": "1.2.1",
   "description": "Universal Local-to-Web AI Coding Harness — Connect Local Workspaces to Gemini, Claude, ChatGPT & DeepSeek via Secure MCP",
-  "main": "bridge.js",
+  "main": "electron/main.js",
   "bin": {
     "bridge": "bridge.js"
   },
@@ -20,6 +20,8 @@
   ],
   "scripts": {
     "start": "node bridge.js",
+    "gui": "electron .",
+    "build:win": "electron-builder --win",
     "test": "node secure-folder-mcp/test_client.js",
     "test:host-binding": "node --test secure-folder-mcp/test_host_binding.js",
     "test:docker": "node --test secure-folder-mcp/test_docker.js",
@@ -56,5 +58,35 @@
   "bugs": {
     "url": "https://github.com/Manimaran-tech/bridge/issues"
   },
-  "homepage": "https://github.com/Manimaran-tech/bridge#readme"
+  "homepage": "https://github.com/Manimaran-tech/bridge#readme",
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.markmayandi.bridge",
+    "productName": "Bridge",
+    "directories": {
+      "output": "dist"
+    },
+    "asarUnpack": [
+      "secure-folder-mcp/**"
+    ],
+    "files": [
+      "electron/**",
+      "ui/**",
+      "secure-folder-mcp/**",
+      "cloudflared.js",
+      "tunnel-manager.js",
+      "images/bridge_logo.png",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "images/bridge_logo.png"
+    }
+  }
 }

@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="100%" height="100%">
-  <rect width="128" height="128" rx="28" fill="#0D1826" stroke="#1A2D44" stroke-width="2" />
-  <!-- DeepSeek Whale Stylized Vector -->
-  <g transform="translate(64,64) scale(0.7)">
-    <path d="M -48,-10 C -44,-36 0,-44 32,-30 C 46,-24 54,-10 46,6 C 36,24 10,34 -20,30 C -36,28 -42,16 -36,6 C -30,-4 -18,-2 -16,6 C -14,14 -22,18 -18,22 C 2,24 24,14 30,-2 C 34,-14 24,-24 4,-26 C -20,-28 -34,-18 -36,-4 C -38,10 -28,24 -10,36 L -24,44 C -44,30 -52,10 -48,-10 Z" fill="#4D88FF" />
-    <circle cx="20" cy="-14" r="4" fill="#FFFFFF" />
-  </g>
-</svg>
