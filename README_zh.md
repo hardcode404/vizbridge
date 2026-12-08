@@ -72,12 +72,22 @@ node bridge.js /path/to/project
 
 ### 4. 桌面端应用（Electron GUI — Windows `.exe`）
 
-Bridge 现已提供基于 Electron 的多实例桌面端 GUI：
+Bridge 现已提供基于 Electron 的多实例桌面端 GUI（**VizBridge**）：
 
-- **多实例管理**：支持添加多个文件夹（不同文件夹或同一文件夹均可）——每个实例都会自动分配独立的本地端口、认证令牌和 Cloudflare 隧道。
-- **自动恢复与链接变更提醒**：重新打开应用时自动恢复上次运行中的实例；若临时 Cloudflare Quick Tunnel 链接重新生成，会弹窗提示并支持一键复制新链接。
+- **多实例管理**：支持添加多个文件夹（不同文件夹或同一文件夹均可）——每个实例都会自动分配独立的本地端口、认证令牌和穿透隧道。
+- **支持 Cloudflare 与 Tailscale Funnel**：可在零配置的 **Cloudflare Quick Tunnel** 与 **Tailscale Funnel** 之间切换；Tailscale Funnel 提供重启不变的固定 `https://<your-pc>.<tailnet>.ts.net` 地址（支持通过 `443`、`8443`、`10000` 端口同时运行最多 3 个实例）。
+- **防卡死自动检查点与快速诊断**：耗时命令在 `60s`（可在设置中调整）后会自动转为后台任务并返回检查点，防止网页端 AI 超时卡死；新增 `check_diagnostics`、批量编辑 `edit_file` 与正则 `search_files`。
+- **自动恢复、系统托盘与链接变更提醒**：重新打开 VizBridge 时自动恢复上次运行中的实例；可在设置中开启 **最小化/关闭到系统托盘**（默认关闭）以在后台保持运行。
 - **独立回滚历史与日志视图**：按实例查看文件修改历史与实时回滚、过滤查看服务器/隧道日志，并在界面中直接审批（Approve/Deny）受保护操作。
-- **全局设置**：支持设置默认审批模式（`default`、`auto`、`review`、`turbo`）、起始端口、健康检查间隔及日志保留行数。
+- **全局设置**：支持设置默认隧道类型、Tailscale CLI 路径、默认审批模式（`default`、`auto`、`review`、`turbo`）、无头浏览器截图分辨率（默认 `720p`）、自动检查点秒数（默认 `60s`）、最小化到托盘（默认关闭）、起始端口及日志保留行数。
+
+#### Tailscale Funnel 配置指南（固定 MCP 地址）
+
+1. 在电脑上安装 [Tailscale](https://tailscale.com/download) 并登录账号。
+2. 前往 [Tailscale 管理控制台 → DNS](https://login.tailscale.com/admin/dns)，开启 **MagicDNS** 与 **HTTPS Certificates**。
+3. 在 Bridge 实例卡片中将 **Tunnel Provider** 切换为 **Tailscale Funnel (Permanent)**（或在 **Settings** 中设为默认）。点击 **Guide** 可随时一键检测本地 Tailscale 状态。
+4. 首次使用时，若 tailnet 尚未启用 Funnel，Bridge 会在顶部提示栏与日志中显示激活链接，点击打开确认一次即可。
+5. *（Windows 权限提示）* 如遇权限拒绝，请在管理员终端运行一次：`tailscale set --operator=%USERNAME%`。
 
 在本地启动 GUI 或打包 Windows `.exe`（输出至 `dist/`）：
 

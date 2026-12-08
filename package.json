@@ -10,6 +10,7 @@
     "bridge.js",
     "cloudflared.js",
     "tunnel-manager.js",
+    "tailscale-tunnel.js",
     "bridge.bat",
     "secure-folder-mcp/server.js",
     "secure-folder-mcp/attach-input.js",
@@ -64,8 +65,8 @@
     "electron-builder": "^26.18.0"
   },
   "build": {
-    "appId": "com.markmayandi.bridge",
-    "productName": "Bridge",
+    "appId": "com.markmayandi.vizbridge",
+    "productName": "VizBridge",
     "directories": {
       "output": "dist"
     },
@@ -78,7 +79,9 @@
       "secure-folder-mcp/**",
       "cloudflared.js",
       "tunnel-manager.js",
-      "images/bridge_logo.png",
+      "tailscale-tunnel.js",
+      "images/vizbridge_logo.png",
+      "images/vizbridge_logo.svg",
       "package.json"
     ],
     "win": {
@@ -86,7 +89,7 @@
         "nsis",
         "portable"
       ],
-      "icon": "images/bridge_logo.png"
+      "icon": "images/vizbridge_logo.png"
     }
   },
   "dependencies": {

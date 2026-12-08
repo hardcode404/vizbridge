@@ -1,12 +1,57 @@
 'use strict';
 
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage } = require('electron');
 const { InstanceManager } = require('./instance-manager');
 
 let mainWindow = null;
 let instanceManager = null;
+let tray = null;
 let isQuitting = false;
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function ensureTray() {
+  if (tray && !tray.isDestroyed()) return tray;
+  const iconPath = path.join(__dirname, '..', 'images', 'vizbridge_logo.png');
+  let icon = nativeImage.createFromPath(iconPath);
+  if (process.platform === 'win32' && !icon.isEmpty()) {
+    icon = icon.resize({ width: 16, height: 16 });
+  }
+  tray = new Tray(icon);
+  tray.setToolTip('VizBridge — Multi-Instance MCP Manager');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Show VizBridge', click: () => showMainWindow() },
+    { type: 'separator' },
+    { label: 'Quit VizBridge', click: () => app.quit() }
+  ]));
+  tray.on('click', () => showMainWindow());
+  tray.on('double-click', () => showMainWindow());
+  return tray;
+}
+
+function destroyTray() {
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+  }
+  tray = null;
+}
+
+function syncTrayState() {
+  if (instanceManager && instanceManager.getSettings().minimizeToTray) {
+    ensureTray();
+  } else if (mainWindow && mainWindow.isVisible()) {
+    destroyTray();
+  }
+}
 
 function createWindow() {
   Menu.setApplicationMenu(null);
@@ -17,8 +62,8 @@ function createWindow() {
     minWidth: 940,
     minHeight: 620,
     backgroundColor: '#0F1115',
-    title: 'Bridge — Multi-Instance MCP Manager',
-    icon: path.join(__dirname, '..', 'images', 'bridge_logo.png'),
+    title: 'VizBridge — Multi-Instance MCP Manager',
+    icon: path.join(__dirname, '..', 'images', 'vizbridge_logo.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -27,6 +72,14 @@ function createWindow() {
   });
 
   mainWindow.loadFile(path.join(__dirname, '..', 'ui', 'index.html'));
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && instanceManager && instanceManager.getSettings().minimizeToTray) {
+      event.preventDefault();
+      ensureTray();
+      mainWindow.hide();
+    }
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -91,6 +144,36 @@ function registerIpcHandlers() {
     return instanceManager.setApprovalMode(id, mode);
   });
 
+  ipcMain.handle('bridge:set-tunnel-provider', (_event, { id, provider }) => {
+    return instanceManager.setTunnelProvider(id, provider);
+  });
+
+  ipcMain.handle('bridge:check-tailscale', () => {
+    return instanceManager.getTailscaleStatus();
+  });
+
+  ipcMain.handle('bridge:pick-tailscale-exe', async () => {
+    const filters = process.platform === 'win32'
+      ? [{ name: 'Tailscale CLI', extensions: ['exe'] }, { name: 'All Files', extensions: ['*'] }]
+      : [{ name: 'All Files', extensions: ['*'] }];
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select tailscale.exe',
+      properties: ['openFile'],
+      filters
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths.length) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('bridge:open-external', async (_event, url) => {
+    const raw = String(url || '').trim();
+    if (/^https:\/\//i.test(raw)) {
+      await shell.openExternal(raw);
+      return true;
+    }
+    return false;
+  });
+
   ipcMain.handle('bridge:revert-file', async (_event, { id, filePath }) => {
     return instanceManager.revertFile(id, filePath);
   });
@@ -99,12 +182,46 @@ function registerIpcHandlers() {
     return instanceManager.clearLogs(id);
   });
 
+  ipcMain.handle('bridge:delete-history-entry', (_event, { id, entryId }) => {
+    return instanceManager.deleteHistoryEntry(id, entryId);
+  });
+
+  ipcMain.handle('bridge:clear-history', (_event, id) => {
+    return instanceManager.clearHistory(id);
+  });
+
+  ipcMain.handle('bridge:add-folder-to-instance', (_event, { id, folderPath }) => {
+    return instanceManager.addFolderToInstance(id, folderPath);
+  });
+
+  ipcMain.handle('bridge:remove-folder-from-instance', (_event, { id, folderPath }) => {
+    return instanceManager.removeFolderFromInstance(id, folderPath);
+  });
+
+  ipcMain.handle('bridge:set-active-folder', (_event, { id, folderPath }) => {
+    return instanceManager.setActiveFolder(id, folderPath);
+  });
+
+  ipcMain.handle('bridge:rollback-conversation', (_event, { id, conversationId, toStepIndex }) => {
+    return instanceManager.rollbackConversation(id, conversationId, toStepIndex);
+  });
+
+  ipcMain.handle('bridge:delete-conversation', (_event, { id, conversationId }) => {
+    return instanceManager.deleteConversation(id, conversationId);
+  });
+
+  ipcMain.handle('bridge:stop-command', (_event, { id, cmdId }) => {
+    return instanceManager.stopCommand(id, cmdId);
+  });
+
   ipcMain.handle('bridge:get-settings', () => {
     return instanceManager.getSettings();
   });
 
   ipcMain.handle('bridge:update-settings', (_event, { patch, applyModeToExisting }) => {
-    return instanceManager.updateSettings(patch, { applyModeToExisting: Boolean(applyModeToExisting) });
+    const updated = instanceManager.updateSettings(patch, { applyModeToExisting: Boolean(applyModeToExisting) });
+    syncTrayState();
+    return updated;
   });
 }
 
@@ -119,6 +236,7 @@ app.whenReady().then(async () => {
 
   registerIpcHandlers();
   createWindow();
+  syncTrayState();
 
   // Auto-resume saved instances after window is ready
   mainWindow.webContents.once('did-finish-load', () => {
@@ -136,6 +254,7 @@ app.on('before-quit', async (event) => {
   if (isQuitting) return;
   event.preventDefault();
   isQuitting = true;
+  destroyTray();
   if (instanceManager) {
     await instanceManager.shutdown();
   }

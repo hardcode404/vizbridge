@@ -21,6 +21,7 @@ const readline = require('readline');
 const http = require('http');
 const crypto = require('crypto');
 const os = require('os');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { BrowserController, readImageFile } = require('./browser-tools');
 const browserController = new BrowserController({
   enabled: process.env.BRIDGE_BROWSER_ENABLED !== '0',
@@ -429,6 +430,48 @@ function recordAndEmitFileChange({ op, resolved, tool, before, after, isDir = fa
     after: afterSafe,
     isDir
   });
+
+  if (op !== 'revert') {
+    const conv = getOrCreateActiveConversation();
+    const step = {
+      id: `step-${nextStepSeq++}`,
+      index: conv.steps.length + 1,
+      ts: now,
+      tool,
+      op,
+      absPath: resolved,
+      relPath,
+      existedBefore: op !== 'create',
+      beforeContent: op === 'create' ? null : beforeSafe,
+      afterContent: afterSafe,
+      added: counts.added ?? 0,
+      removed: counts.removed ?? 0,
+      reverted: false
+    };
+    conv.steps.push(step);
+    conv.updatedAt = now;
+    emitActivity({
+      kind: 'conversation-step',
+      conversation: {
+        id: conv.id,
+        title: conv.title,
+        folder: conv.folder,
+        createdAt: conv.createdAt,
+        updatedAt: conv.updatedAt
+      },
+      step: {
+        id: step.id,
+        index: step.index,
+        ts: step.ts,
+        tool: step.tool,
+        op: step.op,
+        path: step.relPath,
+        added: step.added,
+        removed: step.removed,
+        reverted: step.reverted
+      }
+    });
+  }
 }
 
 function appendProcRing(entry, text) {
@@ -600,6 +643,9 @@ function handleRevertRequest(msg) {
 const APPROVAL_TIMEOUT_MS = 90000; // stay under Cloudflare's ~100s limit for JSON clients
 const pendingApprovals = new Map();
 let nextApprovalId = 1;
+let autoCheckpointSec = Number.isFinite(Number(process.env.BRIDGE_AUTO_CHECKPOINT_SEC))
+  ? Math.max(0, Math.min(300, Number(process.env.BRIDGE_AUTO_CHECKPOINT_SEC)))
+  : 60;
 
 if (typeof process.on === 'function') {
   process.on('message', (msg) => {
@@ -611,6 +657,47 @@ if (typeof process.on === 'function') {
         allowExternalUrls: msg.allowExternalUrls,
         resolution: msg.resolution
       });
+      return;
+    }
+    if (msg.type === 'update-folders') {
+      if (Array.isArray(msg.folders)) {
+        configuredFolders.length = 0;
+        for (const f of msg.folders) {
+          if (!f || typeof f !== 'string') continue;
+          try {
+            const real = fs.realpathSync(path.resolve(f));
+            if (fs.statSync(real).isDirectory()) {
+              approvedSandboxFolders.add(real.toLowerCase());
+              if (!configuredFolders.some((x) => x.toLowerCase() === real.toLowerCase())) {
+                configuredFolders.push(real);
+              }
+            }
+          } catch (e) {}
+        }
+      }
+      if (msg.activeFolder && typeof msg.activeFolder === 'string') {
+        try {
+          const realActive = fs.realpathSync(path.resolve(msg.activeFolder));
+          if (fs.statSync(realActive).isDirectory()) {
+            rootDir = realActive;
+            approvedSandboxFolders.add(realActive.toLowerCase());
+          }
+        } catch (e) {}
+      }
+      return;
+    }
+    if (msg.type === 'revert-conversation-request') {
+      const result = rollbackConversationSteps(msg.conversationId, Number(msg.toStepIndex) || 0);
+      sendIpc({ type: 'revert-conversation-result', requestId: msg.requestId, ...result });
+      return;
+    }
+    if (msg.type === 'update-harness-settings') {
+      if (msg.autoCheckpointSec !== undefined) {
+        const parsed = Number(msg.autoCheckpointSec);
+        if (Number.isFinite(parsed)) {
+          autoCheckpointSec = Math.max(0, Math.min(300, parsed));
+        }
+      }
       return;
     }
     if (msg.type === 'set-approval-mode') {
@@ -676,6 +763,104 @@ function requestHumanApproval(action, detail, reason) {
 
 // Folders the user has approved (or picked) as sandbox roots during this session.
 const approvedSandboxFolders = new Set([rootDir.toLowerCase()]);
+const configuredFolders = [rootDir];
+if (process.env.BRIDGE_FOLDERS) {
+  try {
+    const extra = JSON.parse(process.env.BRIDGE_FOLDERS);
+    if (Array.isArray(extra)) {
+      for (const f of extra) {
+        if (!f || typeof f !== 'string') continue;
+        try {
+          const real = fs.realpathSync(path.resolve(f));
+          if (fs.statSync(real).isDirectory()) {
+            approvedSandboxFolders.add(real.toLowerCase());
+            if (!configuredFolders.some((x) => x.toLowerCase() === real.toLowerCase())) {
+              configuredFolders.push(real);
+            }
+          }
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
+
+const mcpSessionStorage = new AsyncLocalStorage();
+const conversations = new Map();
+const mcpSessionToConvId = new Map();
+let nextConvSeq = 1;
+let nextStepSeq = 1;
+
+function getCurrentMcpSessionId() {
+  const store = mcpSessionStorage.getStore();
+  return (store && store.sessionId) || 'default';
+}
+
+function getOrCreateActiveConversation(explicitConvId) {
+  const sessionId = getCurrentMcpSessionId();
+  let convId = explicitConvId || mcpSessionToConvId.get(sessionId);
+  if (convId && conversations.has(convId)) {
+    return conversations.get(convId);
+  }
+  const id = `conv-${nextConvSeq++}`;
+  const conv = {
+    id,
+    title: `Conversation ${nextConvSeq - 1}`,
+    folder: rootDir,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    steps: []
+  };
+  conversations.set(id, conv);
+  mcpSessionToConvId.set(sessionId, id);
+  return conv;
+}
+
+function rollbackConversationSteps(conversationId, toStepIndex = 0) {
+  const conv = conversations.get(conversationId);
+  if (!conv) {
+    return { ok: false, error: `Conversation "${conversationId}" not found in active session.` };
+  }
+  const targets = conv.steps.filter((s) => !s.reverted && s.index > toStepIndex).reverse();
+  let revertedCount = 0;
+  for (const s of targets) {
+    try {
+      if (s.op === 'create' && !s.existedBefore) {
+        if (fs.existsSync(s.absPath)) {
+          const st = fs.statSync(s.absPath);
+          if (st.isDirectory()) fs.rmSync(s.absPath, { recursive: true, force: true });
+          else fs.unlinkSync(s.absPath);
+        }
+        s.reverted = true;
+        revertedCount++;
+      } else if (s.beforeContent !== null) {
+        fs.mkdirSync(path.dirname(s.absPath), { recursive: true });
+        atomicWriteFile(s.absPath, s.beforeContent);
+        s.reverted = true;
+        revertedCount++;
+      }
+    } catch (e) {
+      return { ok: false, error: `Failed reverting step ${s.index} (${s.relPath}): ${e.message}` };
+    }
+  }
+  conv.updatedAt = Date.now();
+  return {
+    ok: true,
+    conversationId,
+    toStepIndex,
+    revertedCount,
+    steps: conv.steps.map((s) => ({
+      id: s.id,
+      index: s.index,
+      ts: s.ts,
+      tool: s.tool,
+      op: s.op,
+      path: s.relPath,
+      added: s.added,
+      removed: s.removed,
+      reverted: s.reverted
+    }))
+  };
+}
 
 function getForbiddenSandboxReason(dir) {
   const resolved = path.resolve(dir);
@@ -1296,7 +1481,7 @@ const tools = [
   },
   {
     name: 'edit_file',
-    description: 'Bridge Surgical Editor: Atomically replaces a specific text snippet inside an existing file. Automatically creates an undo snapshot before modifying.',
+    description: 'Bridge Surgical Editor: Atomically replaces one or more text snippets inside an existing file (single target/replacement or an edits array). Automatically creates an undo snapshot before modifying.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1306,14 +1491,31 @@ const tools = [
         },
         target: {
           type: 'string',
-          description: 'Exact existing code snippet to replace (must match whitespace exactly).'
+          description: 'Exact existing code snippet to replace (for single edit).'
         },
         replacement: {
           type: 'string',
-          description: 'New code snippet to replace the target with.'
+          description: 'New code snippet to replace the target with (for single edit).'
+        },
+        replace_all: {
+          type: 'boolean',
+          description: 'Replace all occurrences of target (default false).'
+        },
+        edits: {
+          type: 'array',
+          description: 'Optional list of atomic { target, replacement, replace_all } edits to apply in one call.',
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string' },
+              replacement: { type: 'string' },
+              replace_all: { type: 'boolean' }
+            },
+            required: ['target', 'replacement']
+          }
         }
       },
-      required: ['path', 'target', 'replacement']
+      required: ['path']
     }
   },
   {
@@ -1451,6 +1653,32 @@ const tools = [
 
   // --- 8. Core Filesystem Suite (dsh-tool-fs) ---
   {
+    name: 'list_workspaces',
+    description: 'Lists all project folders configured in this VizBridge instance and shows which folder is currently active.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'start_conversation',
+    description: 'Registers or switches the active conversation session so all file edits and rollback steps are tracked separately for this conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Short descriptive title for this conversation (e.g. "Fix Tailscale Auth").'
+        },
+        folder: {
+          type: 'string',
+          description: 'Optional folder path from list_workspaces to activate for this conversation.'
+        }
+      },
+      required: ['title']
+    }
+  },
+  {
     name: 'select_project_folder',
     description: 'Changes the active sandboxed project folder. Use this when the user asks you to work in a different folder (pass folder_path), then continue the task there; all tools then operate inside that folder. The user approves a new folder once in the Bridge dashboard (later switches to it are instant). Drive roots, the home folder itself and system folders are refused. Omit folder_path to open a native folder picker on the user\'s machine.',
     inputSchema: {
@@ -1569,7 +1797,7 @@ const tools = [
   },
   {
     name: 'search_files',
-    description: 'Searches for text or regex patterns across all code files inside the project folder.',
+    description: 'Searches for text or regex patterns across code files inside the project folder, returning path:line matches.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1584,9 +1812,31 @@ const tools = [
         file_extension: {
           type: 'string',
           description: 'Optional extension filter (e.g. ".py", ".js", ".html").'
+        },
+        regex: {
+          type: 'boolean',
+          description: 'Treat query as a JavaScript regular expression (default false).'
+        },
+        case_insensitive: {
+          type: 'boolean',
+          description: 'Perform case-insensitive matching (default false).'
         }
       },
       required: ['query']
+    }
+  },
+  {
+    name: 'check_diagnostics',
+    description: 'Fast LSP-style Diagnostics: Runs syntax, typecheck, or lint checks on specified files or auto-detects the project stack (TypeScript tsc --noEmit, Node --check, Python py_compile/ruff, Go vet, Cargo check). Read-only and bounded under 20s.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional relative file paths to syntax-check directly (e.g. ["src/app.js"]). If omitted, auto-detects workspace checks.'
+        }
+      }
     }
   },
   {
@@ -1685,6 +1935,9 @@ const READ_ONLY_TOOLS = new Set([
   'git_diff',
   'git_status',
   'inspect_dependencies',
+  'check_diagnostics',
+  'list_workspaces',
+  'start_conversation',
   'read',
   'get_current_project',
   'list_directory',
@@ -1758,7 +2011,7 @@ const contextCompactor = createContextCompactor({
 });
 
 function getHarnessInstructions() {
-  return `You are operating as an autonomous software engineering agent running inside the Bridge local coding harness environment.
+  return `You are operating as an autonomous software engineering agent running inside the VizBridge local coding harness environment.
 
 ACTIVE WORKSPACE:
 Directory: "${rootDir}"
@@ -1767,18 +2020,20 @@ FULL CAPABILITY SUITE:
 - Subprocess Execution (execute_command, pwsh, bash): Run linters, unit tests (pytest, npm test), and build tools.
 - Background Services (manage_background_job, jobs): Run local servers in background and inspect logs.
 - Dependency Analyzer (inspect_dependencies): Check package.json / requirements.txt to know the tech stack.
+- Fast Diagnostics (check_diagnostics): Run fast syntax/type/lint checks after editing files.
 - Git Tracking (git_status, git_diff): Inspect and verify all changes.
 - Atomic Undo (revert_file): Roll back changes if an edit introduced a bug.
 - Web Docs (fetch_web_documentation): Query external API docs when needed.
 - Plan Checklist (manage_plan, plan_mode): Track multi-step tasks.
-- Surgical Editor (edit_file, read_file, read_files, write_file, write_files, str_replace_editor): Fast, token-efficient code manipulation.
+- Surgical Editor (edit_file, read_file, read_files, write_file, write_files, str_replace_editor, search_files): Fast, token-efficient code search & manipulation.
+- Visual QA (browser_navigate, browser_screenshot, read_image): Render and visually inspect local web UIs.
 
 RULES:
-1. Always run tests using execute_command to verify changes.
-2. Check git_diff before declaring a task finished.
-3. You are strictly confined to "${rootDir}". All execution runs within this directory.
-4. High Efficiency: When reading multiple files, use "read_files" with an array of paths to retrieve them all in a single fast call.
-5. Batch Operations: When creating or modifying multiple files, use "write_files" with an array of { path, content } objects to execute them atomically in one call.
+1. Locate Before Reading: Use "search_files" (with regex/file_extension) or "list_directory" first, then "read_file" with specific line ranges instead of dumping whole large files.
+2. Verify After Edits: Run "check_diagnostics" and targeted tests via "execute_command" before finishing; inspect "git_diff" to confirm no unintended changes.
+3. Never Repeat Failing Actions: If an edit target fails to match or a command errors, inspect the actual lines/output and change your approach instead of retrying identically.
+4. You are strictly confined to "${rootDir}". All execution runs within this directory.
+5. High Efficiency: Batch multi-file reads with "read_files", batch multi-file writes with "write_files", and batch multiple edits to the same file with "edit_file" (edits array).
 6. Approvals: The user's current approval mode is "${approvalMode}". ${{
     turbo: 'Actions run without asking (harmful commands are still blocked).',
     review: 'The user approves every change (writes, edits, commands, deletes) on their machine; batch related writes with write_files to reduce prompts.',
@@ -1787,7 +2042,9 @@ RULES:
   }[approvalMode]} Prefer "delete_file" for deletes (recoverable from the Bridge trash). If something is denied, do not retry it; continue another way or ask the user.
 7. Safety Policy: Commands that damage the system (disk formatting, shutdown, registry or security changes, privilege elevation, piping downloads into a shell, encoded payloads) are blocked. Do not try to work around a blocked command.
 8. pwsh runs PowerShell, execute_command runs the default system shell (cmd.exe on Windows).
-9. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.`;
+9. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.
+10. Avoid Long-Step Hangs: Keep every tool call and shell command under ${autoCheckpointSec > 0 ? autoCheckpointSec : 60} seconds. Break large installs, builds, or test suites into smaller incremental steps, or use "manage_background_job" (action: "start") for long-running tasks. If "execute_command" returns "[VizBridge Auto-Checkpoint]", do NOT retry the command — call "manage_background_job" (action: "logs" or "status", job_id) to follow up, or split remaining work into smaller steps.
+11. Multi-Folder & Conversation Tracking: Call "list_workspaces" to see all project folders allowed in this VizBridge instance and "select_project_folder" to switch between them. At the start of a new conversation, call "start_conversation" with a short descriptive title (and optional folder) so edits and step rollback stay isolated to this conversation.`;
 }
 
 // ==========================================
@@ -1810,7 +2067,8 @@ async function handleToolCall(name, args) {
 
       await enforceCommandPolicy(cmd, ctx, false);
 
-      const timeoutMs = Math.min(Math.max(5, (args.timeout_seconds || 60)) * 1000, 180000);
+      const timeoutMs = Math.min(Math.max(5, (args.timeout_seconds || 90)) * 1000, 180000);
+      const checkpointMs = autoCheckpointSec > 0 ? autoCheckpointSec * 1000 : 0;
       const maxBuffer = 1024 * 1024 * 4;
       const cmdId = `cmd-${nextCmdId++}`;
       const shellOpt = name === 'pwsh'
@@ -1861,20 +2119,66 @@ async function handleToolCall(name, args) {
         let stderrBytes = 0;
         let settled = false;
         let timedOut = false;
+        let promotedJobRecord = null;
 
         const finish = (exitCode, extraErr) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          clearTimeout(checkpointTimer);
           let output = '';
           if (stdout && stdout.trim()) output += `STDOUT:\n${stdout.trim()}\n`;
           const combinedErr = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
           if (combinedErr && combinedErr.trim()) output += `STDERR:\n${combinedErr.trim()}\n`;
           if (!output) output = '(Command exited with no output)';
-          resolve(`[Bridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${output.trim()}`);
+          resolve(`[VizBridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${output.trim()}`);
         };
 
+        const checkpointTimer = (checkpointMs > 0 && timeoutMs > checkpointMs)
+          ? setTimeout(() => {
+              if (settled) return;
+              pruneFinishedJobs();
+              const runningCount = Array.from(backgroundJobs.values()).filter(j => j.record.status === 'running').length;
+              if (runningCount >= MAX_RUNNING_JOBS) {
+                timedOut = true;
+                killProcessTree(proc);
+                emitCmdExit(procEntry, null, 'SIGTERM', 'timeout');
+                finish(1, `Stopped at ${Math.round(checkpointMs / 1000)}s to prevent MCP chat hang (background job slots full). Break this command into smaller, faster steps.`);
+                return;
+              }
+
+              settled = true;
+              clearTimeout(timer);
+              const jobId = nextJobId++;
+              const initialLog = [stdout, stderr].filter(Boolean).join('\n').slice(-8000);
+              promotedJobRecord = {
+                id: jobId,
+                command: cmd,
+                startTime: new Date(procEntry.startTime).toISOString(),
+                status: 'running',
+                logs: initialLog ? [initialLog] : []
+              };
+              procEntry.background = true;
+              procEntry.jobRecord = promotedJobRecord;
+              activeProcesses.set(`job-${jobId}`, procEntry);
+              backgroundJobs.set(jobId, { proc, record: promotedJobRecord });
+
+              const tailPreview = initialLog ? initialLog.slice(-1500) : '(No output yet)';
+              resolve(
+                `[VizBridge Auto-Checkpoint (${Math.round(checkpointMs / 1000)}s)]\n` +
+                `Command: ${cmd}\n` +
+                `Status: Still running — automatically moved to Background Job #${jobId} (PID: ${proc.pid || 'unknown'}) so this MCP call does not time out and hang.\n\n` +
+                `INSTRUCTIONS FOR AI ASSISTANT:\n` +
+                `- Do NOT re-run this command.\n` +
+                `- Call \`manage_background_job\` with \`{"action": "logs", "job_id": ${jobId}}\` or \`{"action": "status", "job_id": ${jobId}}\` to check progress/completion.\n` +
+                `- For future steps, split slow commands into smaller fast steps (< ${Math.round(checkpointMs / 1000)}s) or launch them directly with \`manage_background_job\` (action: "start").\n\n` +
+                `Output so far:\n${tailPreview}`
+              );
+            }, checkpointMs)
+          : null;
+
         const timer = setTimeout(() => {
+          if (promotedJobRecord) return;
           timedOut = true;
           killProcessTree(proc);
           emitCmdExit(procEntry, null, 'SIGTERM', 'timeout');
@@ -1883,7 +2187,10 @@ async function handleToolCall(name, args) {
 
         proc.stdout.on('data', (chunk) => {
           const text = chunk.toString('utf8');
-          if (stdoutBytes < maxBuffer) {
+          if (promotedJobRecord) {
+            promotedJobRecord.logs.push(text.slice(-8000));
+            if (promotedJobRecord.logs.length > 50) promotedJobRecord.logs.shift();
+          } else if (stdoutBytes < maxBuffer) {
             stdout += text;
             stdoutBytes += chunk.length;
           }
@@ -1892,7 +2199,10 @@ async function handleToolCall(name, args) {
 
         proc.stderr.on('data', (chunk) => {
           const text = chunk.toString('utf8');
-          if (stderrBytes < maxBuffer) {
+          if (promotedJobRecord) {
+            promotedJobRecord.logs.push(text.slice(-8000));
+            if (promotedJobRecord.logs.length > 50) promotedJobRecord.logs.shift();
+          } else if (stderrBytes < maxBuffer) {
             stderr += text;
             stderrBytes += chunk.length;
           }
@@ -1900,11 +2210,21 @@ async function handleToolCall(name, args) {
         });
 
         proc.on('error', (err) => {
+          if (promotedJobRecord) {
+            promotedJobRecord.status = `failed to start: ${err.message}`;
+            promotedJobRecord.endTime = Date.now();
+          }
           emitCmdExit(procEntry, 1, null, 'error');
           finish(1, err.message);
         });
 
         proc.on('close', (code, signal) => {
+          if (promotedJobRecord) {
+            if (promotedJobRecord.status === 'running') {
+              promotedJobRecord.status = `exited with code ${code}`;
+            }
+            promotedJobRecord.endTime = Date.now();
+          }
           if (!procEntry.exitEmitted) {
             const st = procEntry.stoppedByUser ? 'stopped' : (timedOut ? 'timeout' : 'exited');
             emitCmdExit(procEntry, code, signal, st);
@@ -2132,24 +2452,32 @@ async function handleToolCall(name, args) {
       if (isBinaryFile(resolved)) throw new Error(`Cannot edit binary file "${filePath}".`);
 
       const content = fs.readFileSync(resolved, 'utf-8');
-      const target = args.old_string !== undefined ? args.old_string : (args.old_str !== undefined ? args.old_str : args.target);
-      const replacement = args.new_string !== undefined ? args.new_string : (args.new_str !== undefined ? args.new_str : (args.replacement !== undefined ? args.replacement : ''));
-      const replaceAll = args.replace_all || false;
+      const editList = Array.isArray(args.edits) && args.edits.length > 0
+        ? args.edits
+        : [{
+            target: args.old_string !== undefined ? args.old_string : (args.old_str !== undefined ? args.old_str : args.target),
+            replacement: args.new_string !== undefined ? args.new_string : (args.new_str !== undefined ? args.new_str : (args.replacement !== undefined ? args.replacement : '')),
+            replace_all: args.replace_all || false
+          }];
 
-      if (!target) throw new Error('old_string or target parameter is required.');
-      if (!content.includes(target)) {
-        throw new Error(`Target snippet not found in "${filePath}". Check whitespace and indentation.`);
+      let updated = content;
+      for (let i = 0; i < editList.length; i++) {
+        const item = editList[i] || {};
+        const target = item.old_string !== undefined ? item.old_string : (item.old_str !== undefined ? item.old_str : item.target);
+        const replacement = item.new_string !== undefined ? item.new_string : (item.new_str !== undefined ? item.new_str : (item.replacement !== undefined ? item.replacement : ''));
+        if (!target) throw new Error(`Edit #${i + 1}: target / old_string parameter is required.`);
+        if (!updated.includes(target)) {
+          throw new Error(`Edit #${i + 1} target snippet not found in "${filePath}". Check whitespace and indentation.`);
+        }
+        updated = literalReplace(updated, target, replacement, Boolean(item.replace_all));
       }
 
       assertWritable(resolved);
       await gate(ctx, 'write', 'Edit file', path.relative(rootDir, resolved), 'changes a file (undo with revert_file)');
-      const updated = literalReplace(content, target, replacement, replaceAll);
       saveSnapshot(resolved, content);
       atomicWriteFile(resolved, updated);
       recordAndEmitFileChange({ op: 'modify', resolved, tool: name, before: content, after: updated });
-      return replaceAll
-        ? `The file ${filePath} has been updated. All occurrences were successfully replaced.`
-        : `The file ${filePath} has been updated successfully. (Snapshot saved. Can revert with revert_file).`;
+      return `The file ${filePath} has been updated (${editList.length} edit${editList.length > 1 ? 's' : ''} applied; snapshot saved for revert_file).`;
     }
 
     case 'str_replace_editor': {
@@ -2311,6 +2639,49 @@ async function handleToolCall(name, args) {
       return contextCompactor.resume(args);
 
     // --- 8. Core Filesystem Tools ---
+    case 'list_workspaces': {
+      return JSON.stringify({
+        activeFolder: rootDir,
+        folders: configuredFolders
+      }, null, 2);
+    }
+
+    case 'start_conversation': {
+      const title = String(args.title || '').trim() || `Conversation ${nextConvSeq}`;
+      let targetFolder = rootDir;
+      if (args.folder && typeof args.folder === 'string') {
+        const realTarget = fs.realpathSync(path.resolve(args.folder));
+        if (!approvedSandboxFolders.has(realTarget.toLowerCase())) {
+          throw new Error(`Folder "${args.folder}" is not in this instance's allowed workspaces. Add it in VizBridge or call select_project_folder.`);
+        }
+        rootDir = realTarget;
+        targetFolder = realTarget;
+        notifyProjectChanged();
+      }
+      const sessionId = getCurrentMcpSessionId();
+      const id = `conv-${nextConvSeq++}`;
+      const now = Date.now();
+      const conv = {
+        id,
+        title,
+        folder: targetFolder,
+        createdAt: now,
+        updatedAt: now,
+        steps: []
+      };
+      conversations.set(id, conv);
+      mcpSessionToConvId.set(sessionId, id);
+      emitActivity({
+        kind: 'conversation-start',
+        conversation: { id: conv.id, title: conv.title, folder: conv.folder, createdAt: conv.createdAt, updatedAt: conv.updatedAt }
+      });
+      return JSON.stringify({
+        conversation_id: conv.id,
+        title: conv.title,
+        active_folder: conv.folder
+      }, null, 2);
+    }
+
     case 'select_project_folder': {
       let targetPath = args.folder_path;
       if (!targetPath || targetPath === 'browse' || targetPath === 'picker') {
@@ -2641,12 +3012,28 @@ async function handleToolCall(name, args) {
       const targetRel = args.path || '.';
       const query = args.query;
       const extFilter = args.file_extension ? args.file_extension.toLowerCase() : null;
+      const useRegex = Boolean(args.regex);
+      const caseInsensitive = Boolean(args.case_insensitive);
       const resolved = validateAndResolve(targetRel);
 
       const matches = [];
-      const MAX_MATCHES = 40;
+      const MAX_MATCHES = 50;
 
       if (!query || typeof query !== 'string') throw new Error('query parameter is required.');
+      let matcher;
+      if (useRegex) {
+        try {
+          const re = new RegExp(query, caseInsensitive ? 'i' : '');
+          matcher = (line) => re.test(line);
+        } catch (e) {
+          throw new Error(`Invalid regex pattern: ${e.message}`);
+        }
+      } else if (caseInsensitive) {
+        const lowerQ = query.toLowerCase();
+        matcher = (line) => line.toLowerCase().includes(lowerQ);
+      } else {
+        matcher = (line) => line.includes(query);
+      }
       let filesScanned = 0;
       const MAX_FILES_SCANNED = 5000;
 
@@ -2681,7 +3068,7 @@ async function handleToolCall(name, args) {
               const lines = fileContent.split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
                 if (matches.length >= MAX_MATCHES) break;
-                if (lines[i].includes(query)) {
+                if (matcher(lines[i])) {
                   const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
                   matches.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 300)}`);
                 }
@@ -2695,6 +3082,61 @@ async function handleToolCall(name, args) {
       searchDir(resolved, 0);
       if (matches.length === 0) return `No matches found for "${query}".`;
       return `Search results for "${query}":\n\n${matches.join('\n')}`;
+    }
+
+    case 'check_diagnostics': {
+      const targetPaths = Array.isArray(args.paths) ? args.paths.filter((p) => typeof p === 'string' && p.trim()) : [];
+      const runDiagCmd = (cmd, cmdArgs) => new Promise((resolve) => {
+        const proc = spawn(cmd, cmdArgs, { cwd: rootDir, shell: true, windowsHide: true, timeout: 18000 });
+        let out = '';
+        let err = '';
+        proc.stdout?.on('data', (d) => { if (out.length < 16000) out += d.toString('utf8'); });
+        proc.stderr?.on('data', (d) => { if (err.length < 16000) err += d.toString('utf8'); });
+        proc.on('error', (e) => resolve({ ok: false, code: 1, output: e.message }));
+        proc.on('close', (code) => resolve({ ok: code === 0, code: code ?? 1, output: `${out}\n${err}`.trim() }));
+      });
+
+      const results = [];
+      if (targetPaths.length > 0) {
+        for (const rel of targetPaths.slice(0, 15)) {
+          const resolved = validateAndResolve(rel);
+          if (!fs.existsSync(resolved)) {
+            results.push(`${rel}: file not found`);
+            continue;
+          }
+          const ext = path.extname(resolved).toLowerCase();
+          if (ext === '.js' || ext === '.cjs' || ext === '.mjs') {
+            const r = await runDiagCmd('node', ['--check', `"${resolved}"`]);
+            results.push(r.ok ? `${rel}: OK (node --check)` : `${rel}: FAIL\n${r.output}`);
+          } else if (ext === '.py') {
+            const r = await runDiagCmd('python', ['-m', 'py_compile', `"${resolved}"`]);
+            results.push(r.ok ? `${rel}: OK (py_compile)` : `${rel}: FAIL\n${r.output}`);
+          } else if (ext === '.json') {
+            try {
+              JSON.parse(fs.readFileSync(resolved, 'utf8'));
+              results.push(`${rel}: OK (valid JSON)`);
+            } catch (e) {
+              results.push(`${rel}: FAIL\n${e.message}`);
+            }
+          }
+        }
+      }
+
+      if (fs.existsSync(path.join(rootDir, 'tsconfig.json'))) {
+        const r = await runDiagCmd('npx', ['--no-install', 'tsc', '--noEmit', '--pretty', 'false']);
+        results.push(r.ok ? 'TypeScript (tsc --noEmit): OK' : `TypeScript (tsc --noEmit): FAIL\n${r.output.slice(0, 4000)}`);
+      } else if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
+        const r = await runDiagCmd('go', ['vet', './...']);
+        results.push(r.ok ? 'Go (go vet): OK' : `Go (go vet): FAIL\n${r.output.slice(0, 4000)}`);
+      } else if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
+        const r = await runDiagCmd('cargo', ['check', '--message-format=short']);
+        results.push(r.ok ? 'Rust (cargo check): OK' : `Rust (cargo check): FAIL\n${r.output.slice(0, 4000)}`);
+      }
+
+      if (results.length === 0) {
+        return 'No automatic diagnostics runner matched. Pass specific file paths (e.g. .js, .py, .json) or run your test command via execute_command.';
+      }
+      return `[VizBridge Diagnostics]\n${results.join('\n\n')}`;
     }
 
     case 'get_file_info': {
@@ -3250,7 +3692,7 @@ function startHttpServer(port) {
 
         let response;
         try {
-          response = await processJsonRpcMessage(msg);
+          response = await mcpSessionStorage.run({ sessionId: sessionId || 'default' }, () => processJsonRpcMessage(msg));
         } catch (err) {
           response = msg && msg.id !== undefined
             ? { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `Internal error: ${err.message}` } }

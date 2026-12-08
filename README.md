@@ -72,14 +72,24 @@ node bridge.js /path/to/project
 
 ### 4. Desktop App (Electron GUI — Windows `.exe`)
 
-Bridge also includes a multi-instance Desktop GUI built with Electron:
+Bridge also includes a multi-instance Desktop GUI (**VizBridge**) built with Electron:
 
-- **Multi-Instance Manager:** Add multiple folders (different or the same folder) — each instance automatically gets its own local port, auth token, and Cloudflare tunnel.
-- **Auto-Resume & Link Regeneration Notice:** Active instances automatically restart when you reopen the app, and a popup notifies you if a temporary Cloudflare Quick Tunnel URL was regenerated.
+- **Multi-Instance Manager:** Add multiple folders (different or the same folder) — each instance automatically gets its own local port, auth token, and tunnel.
+- **Cloudflare or Tailscale Funnel:** Choose between zero-setup **Cloudflare Quick Tunnels** or **Tailscale Funnel** for a permanent `https://<your-pc>.<tailnet>.ts.net` URL that never changes across restarts (supports up to 3 concurrent Tailscale Funnel instances on HTTPS ports `443`, `8443`, and `10000`).
+- **Anti-Hang Auto-Checkpoint & LSP-Style Diagnostics:** Long shell commands automatically checkpoint into background jobs after `60s` (configurable in Settings) so web AI clients never time out and hang; plus `check_diagnostics`, atomic multi-edit `edit_file`, and regex `search_files`.
+- **Auto-Resume, System Tray & Link Regeneration Notice:** Active instances automatically restart when you reopen VizBridge, a popup notifies you if a temporary Cloudflare Quick Tunnel URL was regenerated, and you can optionally enable **Minimize / close to System Tray** (off by default) in Settings to keep instances running in the background.
 - **Per-Instance Rollback History & Logs:** View file change history, revert live edits, inspect server/tunnel logs, and approve/deny guarded actions from the UI.
-- **Global Settings:** Configure your default approval mode (`default`, `auto`, `review`, `turbo`), starting port, health check interval, and log retention.
+- **Global Settings:** Configure your default tunnel provider, Tailscale CLI path, default approval mode (`default`, `auto`, `review`, `turbo`), headless browser screenshot resolution (`720p` default), step auto-checkpoint (`60s` default), minimize to tray (`off` default), starting port, health check interval, and log retention.
 
-Run the GUI in development or build the Windows `.exe` (`dist/Bridge Setup 1.2.1.exe` and portable `dist/Bridge 1.2.1.exe`):
+#### Tailscale Funnel Setup (Permanent URLs)
+
+1. Install [Tailscale](https://tailscale.com/download) and sign in on your PC.
+2. Open the [Tailscale Admin Console → DNS](https://login.tailscale.com/admin/dns) and enable **MagicDNS** and **HTTPS Certificates**.
+3. In VizBridge, switch an instance's **Tunnel Provider** to **Tailscale Funnel (Permanent)** (or set it as the default in **Settings**). Click **Guide** anytime to run a live Tailscale status check or browse for `tailscale.exe`.
+4. On first run, if your tailnet needs Funnel enabled, VizBridge will display the activation link in the UI banner and logs — open it once to enable Funnel.
+5. *(Windows permission tip)* If Windows denies Funnel access, run `tailscale set --operator=%USERNAME%` once in an Administrator terminal.
+
+Run the GUI in development or build the Windows `.exe` (`dist/VizBridge Setup 1.2.1.exe` and portable `dist/VizBridge 1.2.1.exe`):
 
 ```bash
 npm install

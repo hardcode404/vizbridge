@@ -8,6 +8,8 @@ const state = {
   showToken: false,
   pendingDeleteId: null,
   pendingRevert: null,
+  pendingHistoryAction: null,
+  activeCmdLog: null,
   regenNotifications: []
 };
 
@@ -126,27 +128,36 @@ function renderMainView() {
 
   el('viewName').textContent = inst.name;
   el('viewPath').textContent = inst.projectDir;
+  renderWorkspaceChips(inst);
   setBadge(el('serverBadge'), 'Server', inst.serverStatus);
   setBadge(el('tunnelBadge'), 'Tunnel', inst.tunnelStatus);
 
   const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
+  const isTailscale = inst.tunnelProvider === 'tailscale';
   el('btnToggleRun').textContent = isRunning ? 'Stop' : 'Start';
   el('btnRestartTunnel').disabled = !isRunning;
+  el('btnRestartTunnel').textContent = isTailscale ? 'Re-sync Tunnel' : 'New Tunnel Link';
+  el('btnRestartTunnel').title = isTailscale ? 'Re-sync Tailscale Funnel mapping' : 'Generate a fresh Cloudflare URL';
   el('btnCopyHeader').disabled = !inst.mcpUrl;
   el('btnCopyUrlBox').disabled = !inst.mcpUrl;
 
+  el('mcpUrlInput').placeholder = isTailscale
+    ? 'Waiting for Tailscale Funnel URL...'
+    : 'Waiting for Cloudflare tunnel URL...';
   el('mcpUrlInput').value = inst.mcpUrl || '';
   el('metaPort').textContent = String(inst.port);
   el('metaToken').textContent = state.showToken ? inst.authToken : '••••••••••••••••••••';
   el('btnToggleToken').textContent = state.showToken ? 'Hide' : 'Show';
   el('approvalModeSelect').value = inst.approvalMode;
+  el('tunnelProviderSelect').value = isTailscale ? 'tailscale' : 'cloudflare';
 
   renderApprovals(inst);
+  renderTunnelBanner(inst);
   renderRollbackTab(inst);
   renderLogsTab(inst);
   renderCommandsTab(inst);
 
-  el('tabBadgeRollback').textContent = String(inst.liveFiles.length || inst.history.length || 0);
+  el('tabBadgeRollback').textContent = String((inst.conversations?.length || 0) || inst.liveFiles.length || inst.history.length || 0);
   el('tabBadgeLogs').textContent = String(inst.logs.length);
   el('tabBadgeCommands').textContent = String(inst.commands.length);
 }
@@ -177,7 +188,149 @@ function renderApprovals(inst) {
   banner.querySelector('#btnDenyReq').onclick = () => window.bridgeApi.answerApproval(inst.id, req.id, false);
 }
 
+function renderTunnelBanner(inst) {
+  const banner = el('tunnelBanner');
+  if (!inst || (inst.tunnelStatus !== 'error' && !inst.tunnelActionUrl)) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+
+  const isNotFound = /not found/i.test(inst.errorMessage || '');
+  banner.classList.remove('hidden');
+  banner.innerHTML = `
+    <div style="min-width:0;">
+      <strong>Tunnel Issue:</strong>
+      <span style="word-break: break-word;">${escapeHtml(inst.errorMessage || 'Tunnel failed to connect.')}</span>
+    </div>
+    <div style="display:flex; gap:8px; flex-shrink:0;">
+      ${isNotFound ? `<button id="btnBannerBrowseTs" class="btn btn-primary btn-sm">Choose tailscale.exe…</button>` : ''}
+      ${inst.tunnelActionUrl ? `<button id="btnOpenTunnelAction" class="btn btn-primary btn-sm">Open Tailscale Enable Link</button>` : ''}
+      <button id="btnRetryTunnelBanner" class="btn btn-secondary btn-sm">Retry</button>
+    </div>
+  `;
+
+  if (isNotFound) {
+    banner.querySelector('#btnBannerBrowseTs').onclick = async () => {
+      const picked = await window.bridgeApi.pickTailscaleExe();
+      if (!picked) return;
+      await window.bridgeApi.updateSettings({ tailscalePath: picked }, false);
+      showToast('Tailscale CLI path saved');
+      window.bridgeApi.restartTunnel(inst.id);
+    };
+  }
+  if (inst.tunnelActionUrl) {
+    banner.querySelector('#btnOpenTunnelAction').onclick = () => {
+      window.bridgeApi.openExternal(inst.tunnelActionUrl);
+    };
+  }
+  banner.querySelector('#btnRetryTunnelBanner').onclick = () => {
+    window.bridgeApi.restartTunnel(inst.id);
+  };
+}
+
+function renderWorkspaceChips(inst) {
+  const wrap = el('workspaceChips');
+  wrap.innerHTML = '';
+  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+  for (const folder of folders) {
+    const isActive = folder.toLowerCase() === inst.projectDir.toLowerCase();
+    const chip = document.createElement('div');
+    chip.className = `ws-chip${isActive ? ' active' : ''}`;
+    chip.title = folder;
+    const label = folder.split(/[\\/]/).filter(Boolean).pop() || folder;
+    chip.innerHTML = `
+      <span>${isActive ? '● ' : ''}${escapeHtml(label)}</span>
+      ${folders.length > 1 ? `<button class="ws-chip-del" title="Remove folder from instance">×</button>` : ''}
+    `;
+    chip.onclick = async (e) => {
+      if (e.target.classList.contains('ws-chip-del')) return;
+      if (!isActive) {
+        await window.bridgeApi.setActiveFolder(inst.id, folder);
+        showToast(`Active folder switched to "${label}"`);
+      }
+    };
+    const delBtn = chip.querySelector('.ws-chip-del');
+    if (delBtn) {
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await window.bridgeApi.removeFolderFromInstance(inst.id, folder);
+        showToast(`Removed "${label}"`);
+      };
+    }
+    wrap.appendChild(chip);
+  }
+}
+
 function renderRollbackTab(inst) {
+  const convContainer = el('conversationsList');
+  convContainer.innerHTML = '';
+  const convs = Array.isArray(inst.conversations) ? inst.conversations : [];
+  if (!convs.length) {
+    convContainer.innerHTML = `<div class="muted" style="padding: 8px 0;">No conversation edits recorded in this session yet.</div>`;
+  } else {
+    for (const conv of convs) {
+      const steps = Array.isArray(conv.steps) ? conv.steps : [];
+      const activeSteps = steps.filter((s) => !s.reverted);
+      const card = document.createElement('div');
+      card.className = 'conv-card';
+      card.innerHTML = `
+        <div class="conv-header">
+          <div>
+            <strong>${escapeHtml(conv.title || conv.id)}</strong>
+            <span class="muted" style="margin-left:8px;">${activeSteps.length}/${steps.length} active step(s) · ${formatTime(conv.updatedAt || conv.createdAt)}</span>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            <button class="btn btn-secondary btn-xs btn-conv-rollback" ${inst.serverStatus === 'online' && activeSteps.length > 0 ? '' : 'disabled'}>Rollback Entire Conversation</button>
+            <button class="btn btn-danger-outline btn-xs btn-conv-del">Delete</button>
+          </div>
+        </div>
+        <div class="conv-steps">
+          ${steps.length === 0 ? `<div class="muted">No file edits yet.</div>` : steps.slice(-12).map((s) => `
+            <div class="conv-step-row${s.reverted ? ' reverted' : ''}">
+              <div>
+                <span class="muted">#${s.index}</span>
+                <span class="op-pill op-${escapeHtml(s.op)}">${escapeHtml(s.op)}</span>
+                <code>${escapeHtml(s.path)}</code>
+                <span class="muted">(${escapeHtml(s.tool)})</span>
+              </div>
+              ${!s.reverted && inst.serverStatus === 'online' ? `<button class="btn btn-ghost btn-xs btn-step-rollback" data-step="${s.index}">Undo from #${s.index}</button>` : `<span class="muted">${s.reverted ? 'Reverted' : ''}</span>`}
+            </div>
+          `).join('')}
+        </div>
+      `;
+      card.querySelector('.btn-conv-rollback').onclick = () => openHistoryConfirmModal({
+        mode: 'rollback-conv',
+        instId: inst.id,
+        convId: conv.id,
+        toStepIndex: 0,
+        title: 'Rollback Entire Conversation?',
+        msg: `Undo all ${activeSteps.length} active file edit(s) made in "${conv.title || conv.id}" in reverse order?`
+      });
+      card.querySelector('.btn-conv-del').onclick = () => openHistoryConfirmModal({
+        mode: 'delete-conv',
+        instId: inst.id,
+        convId: conv.id,
+        title: 'Delete Conversation Record?',
+        msg: `Remove conversation "${conv.title || conv.id}" from the session list? (Files on disk are not changed.)`
+      });
+      card.querySelectorAll('.btn-step-rollback').forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.step);
+          openHistoryConfirmModal({
+            mode: 'rollback-conv',
+            instId: inst.id,
+            convId: conv.id,
+            toStepIndex: Math.max(0, idx - 1),
+            title: `Rollback Steps #${idx}–#${steps.length}?`,
+            msg: `Undo step #${idx} and all later steps in "${conv.title || conv.id}"?`
+          });
+        };
+      });
+      convContainer.appendChild(card);
+    }
+  }
+
   const liveContainer = el('liveFilesList');
   liveContainer.innerHTML = '';
 
@@ -206,6 +359,7 @@ function renderRollbackTab(inst) {
 
   const histContainer = el('historyList');
   histContainer.innerHTML = '';
+  el('btnClearHistory').disabled = !inst.history.length;
   if (!inst.history.length) {
     histContainer.innerHTML = `<div class="muted" style="padding: 8px 0;">No saved change history for this instance yet.</div>`;
   } else {
@@ -220,7 +374,15 @@ function renderRollbackTab(inst) {
           </div>
           <div class="row-sub">+${h.added || 0} / -${h.removed || 0} · ${escapeHtml(h.tool)} · ${formatTime(h.ts)}</div>
         </div>
+        <button class="btn btn-danger-outline btn-xs btn-del-hist" title="Delete history entry">Delete</button>
       `;
+      row.querySelector('.btn-del-hist').onclick = () => openHistoryConfirmModal({
+        mode: 'delete',
+        instId: inst.id,
+        entryId: h.id,
+        title: 'Delete Rollback History Entry?',
+        msg: `Remove saved change record for "${h.path}" (${formatTime(h.ts)})?`
+      });
       histContainer.appendChild(row);
     }
   }
@@ -252,6 +414,38 @@ function renderLogsTab(inst) {
   }
 }
 
+function formatCommandLogText(cmd) {
+  const header = `Command: ${cmd.command}\nStatus: ${cmd.status}${cmd.code !== null ? ` (exit ${cmd.code})` : ''}\nStarted: ${formatTime(cmd.startTime)}${cmd.endTime ? ` · Ended: ${formatTime(cmd.endTime)}` : ''}`;
+  const body = cmd.output && cmd.output.trim() ? cmd.output : '(No output captured yet)';
+  return `${header}\n\n${body}`;
+}
+
+function updateCmdLogModalIfOpen(inst) {
+  if (!state.activeCmdLog || state.activeCmdLog.instId !== inst.id) return;
+  const cmd = inst.commands.find((c) => c.id === state.activeCmdLog.cmdId);
+  if (!cmd) return;
+  el('cmdLogTitle').textContent = `Command: ${cmd.command}`;
+  el('cmdLogMeta').textContent = `Status: ${cmd.status}${cmd.code !== null ? ` (exit ${cmd.code})` : ''} · Started: ${formatTime(cmd.startTime)}`;
+  const pre = el('cmdLogContent');
+  const wasAtBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+  pre.textContent = cmd.output && cmd.output.length ? cmd.output : '(No output captured yet)';
+  if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
+  const stopBtn = el('btnCmdLogStop');
+  if (cmd.status === 'running') {
+    stopBtn.classList.remove('hidden');
+  } else {
+    stopBtn.classList.add('hidden');
+  }
+}
+
+function openCmdLogModal(inst, cmd) {
+  state.activeCmdLog = { instId: inst.id, cmdId: cmd.id };
+  updateCmdLogModalIfOpen(inst);
+  el('cmdLogModal').classList.remove('hidden');
+  const pre = el('cmdLogContent');
+  pre.scrollTop = pre.scrollHeight;
+}
+
 function renderCommandsTab(inst) {
   const list = el('commandsList');
   list.innerHTML = '';
@@ -260,17 +454,47 @@ function renderCommandsTab(inst) {
     return;
   }
 
-  for (const cmd of [...inst.commands].reverse()) {
+  // Sort running commands on top (newest first), followed by completed commands (newest first)
+  const sorted = [...inst.commands].sort((a, b) => {
+    const aRun = a.status === 'running' ? 1 : 0;
+    const bRun = b.status === 'running' ? 1 : 0;
+    if (aRun !== bRun) return bRun - aRun;
+    return (b.startTime || 0) - (a.startTime || 0);
+  });
+
+  for (const cmd of sorted) {
+    const isRunning = cmd.status === 'running';
     const row = document.createElement('div');
-    row.className = 'list-row';
+    row.className = `list-row${isRunning ? ' list-row-running' : ''}`;
     row.innerHTML = `
       <div class="row-left">
-        <div class="row-title"><code>${escapeHtml(cmd.command)}</code></div>
+        <div class="row-title">
+          ${isRunning ? `<span class="cmd-running-pill">RUNNING</span>` : ''}
+          <code>${escapeHtml(cmd.command)}</code>
+        </div>
         <div class="row-sub">Status: ${escapeHtml(cmd.status)} ${cmd.code !== null ? `(exit ${cmd.code})` : ''} · ${formatTime(cmd.startTime)}</div>
       </div>
+      <div style="display:flex; gap:6px; flex-shrink:0;">
+        <button class="btn btn-secondary btn-xs btn-cmd-view">View Log</button>
+        <button class="btn btn-secondary btn-xs btn-cmd-copy">Copy Log</button>
+        ${isRunning ? `<button class="btn btn-danger btn-xs btn-cmd-stop">Stop</button>` : ''}
+      </div>
     `;
+    row.querySelector('.btn-cmd-view').onclick = () => openCmdLogModal(inst, cmd);
+    row.querySelector('.btn-cmd-copy').onclick = async () => {
+      await window.bridgeApi.copyText(formatCommandLogText(cmd));
+      showToast('Copied command log');
+    };
+    if (isRunning) {
+      row.querySelector('.btn-cmd-stop').onclick = async () => {
+        await window.bridgeApi.stopCommand(inst.id, cmd.id);
+        showToast('Stop signal sent to command');
+      };
+    }
     list.appendChild(row);
   }
+
+  updateCmdLogModalIfOpen(inst);
 }
 
 function renderAll() {
@@ -298,6 +522,18 @@ function openRevertModal(id, filePath) {
   state.pendingRevert = { id, filePath };
   el('revertTargetPath').textContent = filePath;
   el('revertModal').classList.remove('hidden');
+}
+
+function openHistoryConfirmModal(action) {
+  state.pendingHistoryAction = action;
+  el('historyConfirmTitle').textContent = action.title;
+  el('historyConfirmMsg').textContent = action.msg;
+  el('historyConfirmModal').classList.remove('hidden');
+}
+
+function closeHistoryConfirmModal() {
+  state.pendingHistoryAction = null;
+  el('historyConfirmModal').classList.add('hidden');
 }
 
 function closeRevertModal() {
@@ -357,6 +593,15 @@ el('btnOpenFolder').onclick = () => {
   if (inst) window.bridgeApi.openFolder(inst.projectDir);
 };
 
+el('btnAddWorkspaceFolder').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  const folder = await window.bridgeApi.pickFolder();
+  if (!folder) return;
+  await window.bridgeApi.addFolderToInstance(inst.id, folder);
+  showToast('Added workspace folder to instance');
+};
+
 el('btnToggleRun').onclick = async () => {
   const inst = getSelectedInstance();
   if (!inst) return;
@@ -372,7 +617,7 @@ el('btnRestartTunnel').onclick = async () => {
   const inst = getSelectedInstance();
   if (!inst) return;
   await window.bridgeApi.restartTunnel(inst.id);
-  showToast('Regenerating Cloudflare tunnel...');
+  showToast(inst.tunnelProvider === 'tailscale' ? 'Re-syncing Tailscale Funnel...' : 'Regenerating Cloudflare tunnel...');
 };
 
 el('btnCopyHeader').onclick = () => copyMcpUrl(getSelectedInstance());
@@ -394,6 +639,76 @@ el('approvalModeSelect').onchange = async (e) => {
   await window.bridgeApi.setApprovalMode(inst.id, e.target.value);
 };
 
+el('tunnelProviderSelect').onchange = async (e) => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  await window.bridgeApi.setTunnelProvider(inst.id, e.target.value);
+  showToast(`Switched tunnel provider to ${e.target.value === 'tailscale' ? 'Tailscale Funnel' : 'Cloudflare'}`);
+};
+
+async function refreshTailscaleStatusUI() {
+  const box = el('tsStatusSummary');
+  box.innerHTML = '<strong>Status:</strong> <span class="muted">Checking Tailscale...</span>';
+  const st = await window.bridgeApi.checkTailscale();
+  if (!st.installed) {
+    box.innerHTML = `<strong>Status:</strong> <span style="color:var(--red)">Not Installed</span> — <span class="muted">${escapeHtml(st.error)}</span>`;
+    return;
+  }
+  if (!st.connected) {
+    box.innerHTML = `<strong>Status:</strong> <span style="color:var(--amber)">${escapeHtml(st.backendState)}</span> — <span class="muted">${escapeHtml(st.error)}</span>`;
+    return;
+  }
+  const httpsText = st.httpsEnabled ? 'HTTPS Ready' : 'Enable HTTPS Certs in Admin -> DNS';
+  box.innerHTML = `<strong>Status:</strong> <span style="color:var(--volt)">Connected</span> · <code>${escapeHtml(st.dnsName || 'no MagicDNS')}</code> · <span class="muted">${escapeHtml(httpsText)}</span>`;
+}
+
+function openTailscaleGuideModal() {
+  el('tailscaleGuideModal').classList.remove('hidden');
+  refreshTailscaleStatusUI();
+}
+
+el('btnTailscaleGuide').onclick = openTailscaleGuideModal;
+el('btnSettingsTailscaleGuide').onclick = openTailscaleGuideModal;
+el('btnCheckTailscale').onclick = refreshTailscaleStatusUI;
+el('btnGuideBrowseTs').onclick = async () => {
+  const picked = await window.bridgeApi.pickTailscaleExe();
+  if (!picked) return;
+  await window.bridgeApi.updateSettings({ tailscalePath: picked }, false);
+  el('setTailscalePath').value = picked;
+  showToast('Tailscale CLI path saved');
+  refreshTailscaleStatusUI();
+};
+el('btnBrowseTailscalePath').onclick = async () => {
+  const picked = await window.bridgeApi.pickTailscaleExe();
+  if (picked) el('setTailscalePath').value = picked;
+};
+el('btnClearTailscalePath').onclick = () => {
+  el('setTailscalePath').value = '';
+};
+el('btnCmdLogClose').onclick = () => {
+  state.activeCmdLog = null;
+  el('cmdLogModal').classList.add('hidden');
+};
+
+el('btnCmdLogCopy').onclick = async () => {
+  if (!state.activeCmdLog) return;
+  const inst = state.instances.find((i) => i.id === state.activeCmdLog.instId);
+  const cmd = inst && inst.commands.find((c) => c.id === state.activeCmdLog.cmdId);
+  if (!cmd) return;
+  await window.bridgeApi.copyText(formatCommandLogText(cmd));
+  showToast('Copied command log');
+};
+
+el('btnCmdLogStop').onclick = async () => {
+  if (!state.activeCmdLog) return;
+  await window.bridgeApi.stopCommand(state.activeCmdLog.instId, state.activeCmdLog.cmdId);
+  showToast('Stop signal sent to command');
+};
+
+el('btnCloseTsGuide').onclick = () => el('tailscaleGuideModal').classList.add('hidden');
+el('btnOpenTsDownload').onclick = () => window.bridgeApi.openExternal('https://tailscale.com/download');
+el('btnOpenTsDns').onclick = () => window.bridgeApi.openExternal('https://login.tailscale.com/admin/dns');
+
 el('btnClearLogs').onclick = async () => {
   const inst = getSelectedInstance();
   if (inst) await window.bridgeApi.clearLogs(inst.id);
@@ -411,6 +726,41 @@ el('btnConfirmDelete').onclick = async () => {
   }
   renderAll();
   showToast('Instance deleted');
+};
+
+el('btnClearHistory').onclick = () => {
+  const inst = getSelectedInstance();
+  if (!inst || !inst.history.length) return;
+  openHistoryConfirmModal({
+    mode: 'clear',
+    instId: inst.id,
+    title: 'Clear All Rollback History?',
+    msg: `Delete all ${inst.history.length} saved rollback history entries for "${inst.name}"? This cannot be undone.`
+  });
+};
+
+el('btnCancelHistoryConfirm').onclick = closeHistoryConfirmModal;
+el('btnDoHistoryConfirm').onclick = async () => {
+  const act = state.pendingHistoryAction;
+  closeHistoryConfirmModal();
+  if (!act) return;
+  if (act.mode === 'delete') {
+    await window.bridgeApi.deleteHistoryEntry(act.instId, act.entryId);
+    showToast('Deleted history entry');
+  } else if (act.mode === 'clear') {
+    await window.bridgeApi.clearHistory(act.instId);
+    showToast('Cleared rollback history');
+  } else if (act.mode === 'rollback-conv') {
+    const res = await window.bridgeApi.rollbackConversation(act.instId, act.convId, act.toStepIndex || 0);
+    if (res && res.ok) {
+      showToast(`Rolled back ${res.revertedCount} step(s)`);
+    } else {
+      showToast(`Rollback failed: ${(res && res.error) || 'Unknown error'}`);
+    }
+  } else if (act.mode === 'delete-conv') {
+    await window.bridgeApi.deleteConversation(act.instId, act.convId);
+    showToast('Deleted conversation record');
+  }
 };
 
 el('btnCancelRevert').onclick = closeRevertModal;
@@ -433,15 +783,19 @@ el('btnCloseRegen').onclick = () => {
 
 el('btnOpenSettings').onclick = async () => {
   const s = await window.bridgeApi.getSettings();
+  el('setDefaultTunnelProvider').value = s.defaultTunnelProvider || 'cloudflare';
+  el('setTailscalePath').value = s.tailscalePath || '';
   el('setDefaultMode').value = s.defaultApprovalMode || 'default';
   el('setBasePort').value = s.basePort || 3737;
   el('setHealthInterval').value = s.tunnelHealthIntervalSec ?? 30;
+  el('setAutoCheckpointSec').value = s.autoCheckpointSec ?? 60;
   el('setMaxLogs').value = s.maxLogLines || 500;
   el('setScreenshotRes').value = s.screenshotResolution || '720p';
   el('chkEnableBrowser').checked = s.enableBrowserTool !== false;
   el('chkAllowExternalUrls').checked = Boolean(s.browserAllowExternalUrls);
   el('chkAutoResume').checked = s.autoResumeOnBoot !== false;
   el('chkNotifyRegen').checked = s.notifyLinkRegen !== false;
+  el('chkMinimizeToTray').checked = Boolean(s.minimizeToTray);
   el('chkApplyModeExisting').checked = false;
   el('settingsModal').classList.remove('hidden');
 };
@@ -452,15 +806,19 @@ el('btnCancelSettings').onclick = () => {
 
 el('btnSaveSettings').onclick = async () => {
   const patch = {
+    defaultTunnelProvider: el('setDefaultTunnelProvider').value,
+    tailscalePath: el('setTailscalePath').value.trim(),
     defaultApprovalMode: el('setDefaultMode').value,
     basePort: Number(el('setBasePort').value) || 3737,
     tunnelHealthIntervalSec: Math.max(0, Number(el('setHealthInterval').value) || 0),
+    autoCheckpointSec: Math.max(0, Math.min(300, Number(el('setAutoCheckpointSec').value) ?? 60)),
     maxLogLines: Number(el('setMaxLogs').value) || 500,
     screenshotResolution: el('setScreenshotRes').value,
     enableBrowserTool: el('chkEnableBrowser').checked,
     browserAllowExternalUrls: el('chkAllowExternalUrls').checked,
     autoResumeOnBoot: el('chkAutoResume').checked,
-    notifyLinkRegen: el('chkNotifyRegen').checked
+    notifyLinkRegen: el('chkNotifyRegen').checked,
+    minimizeToTray: el('chkMinimizeToTray').checked
   };
   const applyExisting = el('chkApplyModeExisting').checked;
   await window.bridgeApi.updateSettings(patch, applyExisting);

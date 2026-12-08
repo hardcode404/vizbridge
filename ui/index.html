@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
-  <title>Bridge — Multi-Instance MCP Manager</title>
+  <title>VizBridge — Multi-Instance MCP Manager</title>
+  <link rel="icon" type="image/svg+xml" href="../images/vizbridge_logo.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -14,9 +15,9 @@
       <div class="sidebar-header">
         <div class="brand-row">
           <div class="brand">
-            <div class="brand-mark">B</div>
+            <div class="brand-mark"><img src="../images/vizbridge_logo.svg" alt="VizBridge" /></div>
             <div>
-              <div class="brand-title">BRIDGE</div>
+              <div class="brand-title">VIZBRIDGE</div>
               <div class="brand-sub">MCP Workspace Manager</div>
             </div>
           </div>
@@ -43,11 +44,11 @@
       <div id="emptyState" class="empty-state">
         <div class="empty-card">
           <div class="empty-icon">⚡</div>
-          <h2>No Bridge Instances Yet</h2>
+          <h2>No VizBridge Instances Yet</h2>
           <p>
             Add any local project folder (even the same folder multiple times).
-            Bridge will automatically assign a free port, generate an auth token,
-            and launch a Cloudflare tunnel for your AI web client.
+            VizBridge will automatically assign a free port, generate an auth token,
+            and launch a Cloudflare or Tailscale tunnel for your AI web client.
           </p>
           <button id="btnEmptyAdd" class="btn btn-primary btn-lg">+ Select Project Folder</button>
         </div>
@@ -66,7 +67,9 @@
             <div class="path-row">
               <code id="viewPath" class="folder-path"></code>
               <button id="btnOpenFolder" class="btn btn-ghost btn-xs" title="Open in Explorer">Open Folder</button>
+              <button id="btnAddWorkspaceFolder" class="btn btn-secondary btn-xs" title="Add another allowed folder to this instance">+ Add Folder</button>
             </div>
+            <div id="workspaceChips" class="workspace-chips"></div>
           </div>
 
           <div class="header-actions">
@@ -79,6 +82,9 @@
 
         <!-- Pending Approvals Banner -->
         <div id="approvalBanner" class="approval-banner hidden"></div>
+
+        <!-- Tunnel Error / Tailscale Activation Banner -->
+        <div id="tunnelBanner" class="tunnel-error-banner hidden"></div>
 
         <!-- Connection Card -->
         <section class="connection-card">
@@ -111,6 +117,16 @@
                 <option value="turbo">Turbo (Auto-approve all)</option>
               </select>
             </div>
+            <div class="meta-item">
+              <span class="meta-label">Tunnel Provider</span>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <select id="tunnelProviderSelect" class="select-input">
+                  <option value="cloudflare">Cloudflare Quick Tunnel</option>
+                  <option value="tailscale">Tailscale Funnel (Permanent)</option>
+                </select>
+                <button id="btnTailscaleGuide" class="btn btn-ghost btn-xs" title="Tailscale Funnel Setup Instructions">Guide</button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -131,8 +147,16 @@
         <section id="tab-rollback" class="tab-panel active">
           <div class="panel-subheader">
             <div>
+              <strong>Conversations (Per-Chat Step Rollback)</strong>
+              <span class="muted">Rollback an entire AI conversation or back to a specific step</span>
+            </div>
+          </div>
+          <div id="conversationsList" class="list-container"></div>
+
+          <div class="panel-subheader" style="margin-top: 18px;">
+            <div>
               <strong>Live Session Snapshots</strong>
-              <span class="muted">Revert AI file edits while this instance is running</span>
+              <span class="muted">Revert individual AI file edits while this instance is running</span>
             </div>
           </div>
           <div id="liveFilesList" class="list-container"></div>
@@ -142,6 +166,7 @@
               <strong>Saved Change History</strong>
               <span class="muted">Persisted across app restarts for this instance</span>
             </div>
+            <button id="btnClearHistory" class="btn btn-danger-outline btn-xs">Clear History</button>
           </div>
           <div id="historyList" class="list-container"></div>
         </section>
@@ -207,6 +232,22 @@
     </div>
   </div>
 
+  <!-- Modal: Delete / Clear Rollback History Confirmation -->
+  <div id="historyConfirmModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="historyConfirmTitle">Delete History Entry?</h3>
+      </div>
+      <div class="modal-body">
+        <p id="historyConfirmMsg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelHistoryConfirm" class="btn btn-secondary">Cancel</button>
+        <button id="btnDoHistoryConfirm" class="btn btn-danger">Confirm</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Tunnel Link Regenerated -->
   <div id="regenModal" class="modal-backdrop hidden">
     <div class="modal-card modal-wide">
@@ -215,7 +256,7 @@
       </div>
       <div class="modal-body">
         <p>
-          After restarting Bridge, Cloudflare Quick Tunnel generated a new public URL
+          After restarting VizBridge, Cloudflare Quick Tunnel generated a new public URL
           because the previous temporary link expired. Update your AI client with the new link below:
         </p>
         <div id="regenList" class="regen-list"></div>
@@ -230,11 +271,31 @@
   <div id="settingsModal" class="modal-backdrop hidden">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h3>Bridge Settings</h3>
+        <h3>VizBridge Settings</h3>
       </div>
       <div class="modal-body settings-form">
-        <div class="form-row">
-          <label for="setDefaultMode">Default Approval Mode (for new instances)</label>
+          <div class="form-row">
+            <label for="setDefaultTunnelProvider">Default Tunnel Provider (for new instances)</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <select id="setDefaultTunnelProvider" class="select-input" style="flex:1;">
+                <option value="cloudflare">Cloudflare Quick Tunnel (Zero setup, random URL)</option>
+                <option value="tailscale">Tailscale Funnel (Permanent URL, requires Tailscale)</option>
+              </select>
+              <button id="btnSettingsTailscaleGuide" type="button" class="btn btn-secondary btn-sm">Tailscale Guide</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label for="setTailscalePath">Tailscale CLI Path (Optional — auto-detected if empty)</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input id="setTailscalePath" type="text" class="text-input" style="flex:1;" placeholder="Auto-detect (e.g. C:\Program Files\Tailscale\tailscale.exe)" />
+              <button id="btnBrowseTailscalePath" type="button" class="btn btn-secondary btn-sm">Browse…</button>
+              <button id="btnClearTailscalePath" type="button" class="btn btn-ghost btn-sm">Clear</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label for="setDefaultMode">Default Approval Mode (for new instances)</label>
           <select id="setDefaultMode" class="select-input">
             <option value="default">Default (Ask deletes/risky)</option>
             <option value="auto">Auto (Ask if not undoable)</option>
@@ -254,6 +315,10 @@
           <div class="form-row">
             <label for="setHealthInterval">Tunnel Health Check (sec, 0=off)</label>
             <input id="setHealthInterval" type="number" min="0" max="3600" class="text-input" />
+          </div>
+          <div class="form-row">
+            <label for="setAutoCheckpointSec">Step Auto-Checkpoint (sec, 0=off)</label>
+            <input id="setAutoCheckpointSec" type="number" min="0" max="300" class="text-input" />
           </div>
           <div class="form-row">
             <label for="setMaxLogs">Max Log Lines per Instance</label>
@@ -283,11 +348,87 @@
           <label class="checkbox-label">
             <input id="chkNotifyRegen" type="checkbox" /> Show popup when Cloudflare link regenerates on startup
           </label>
+          <label class="checkbox-label">
+            <input id="chkMinimizeToTray" type="checkbox" /> Close to System Tray (keep running in background when closed)
+          </label>
         </div>
       </div>
       <div class="modal-footer">
         <button id="btnCancelSettings" class="btn btn-secondary">Cancel</button>
         <button id="btnSaveSettings" class="btn btn-primary">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Tailscale Funnel Setup Guide (rendered after Settings so it opens on top) -->
+  <div id="tailscaleGuideModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>Tailscale Funnel Setup Guide (Permanent MCP URL)</h3>
+      </div>
+      <div class="modal-body">
+        <div class="guide-status-box">
+          <div id="tsStatusSummary">
+            <strong>Status:</strong> <span class="muted">Click Check Status to inspect local Tailscale setup.</span>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            <button id="btnGuideBrowseTs" type="button" class="btn btn-secondary btn-sm">Browse Path…</button>
+            <button id="btnCheckTailscale" type="button" class="btn btn-secondary btn-sm">Check Status</button>
+          </div>
+        </div>
+
+        <div class="guide-steps">
+          <div class="guide-step">
+            <strong>1. Install Tailscale &amp; Sign In</strong>
+            <p class="muted" style="margin-top:4px;">
+              Install Tailscale on Windows and sign in via the system tray icon.
+              <button id="btnOpenTsDownload" type="button" class="btn btn-ghost btn-xs" style="margin-left:6px;">Download Tailscale</button>
+            </p>
+          </div>
+          <div class="guide-step">
+            <strong>2. Enable MagicDNS &amp; HTTPS Certificates</strong>
+            <p class="muted" style="margin-top:4px;">
+              In your Tailscale Admin Console under <strong>DNS</strong>, make sure <strong>MagicDNS</strong> is enabled and click <strong>Enable HTTPS</strong>.
+              <button id="btnOpenTsDns" type="button" class="btn btn-ghost btn-xs" style="margin-left:6px;">Open DNS Settings</button>
+            </p>
+          </div>
+          <div class="guide-step">
+            <strong>3. Switch Tunnel Provider to Tailscale Funnel</strong>
+            <p class="muted" style="margin-top:4px;">
+              Select <strong>Tailscale Funnel (Permanent)</strong> in an instance card (or set it as default in Settings).
+              Your MCP URL becomes permanent: <code>https://&lt;your-pc&gt;.&lt;tailnet&gt;.ts.net/mcp?token=...</code>.
+              On first use, if Tailscale asks you to enable Funnel for your tailnet, click the activation link that appears in VizBridge's banner or Logs tab.
+            </p>
+          </div>
+          <div class="guide-step">
+            <strong>4. Multi-Instance Port Limit &amp; Windows Permissions</strong>
+            <p class="muted" style="margin-top:4px;">
+              Tailscale Funnel supports up to <strong>3 concurrent instances</strong> per PC (using HTTPS ports <code>443</code>, <code>8443</code>, and <code>10000</code>). Extra instances can continue using Cloudflare.
+              If Windows denies Funnel permissions, run once in an Admin terminal: <code>tailscale set --operator=%USERNAME%</code>
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCloseTsGuide" type="button" class="btn btn-primary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Command Log Viewer -->
+  <div id="cmdLogModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3 id="cmdLogTitle">Command Output</h3>
+      </div>
+      <div class="modal-body">
+        <div id="cmdLogMeta" class="muted" style="margin-bottom: 8px;"></div>
+        <pre id="cmdLogContent" class="cmd-log-pre"></pre>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCmdLogStop" type="button" class="btn btn-danger hidden">Stop Command</button>
+        <button id="btnCmdLogCopy" type="button" class="btn btn-secondary">Copy Log</button>
+        <button id="btnCmdLogClose" type="button" class="btn btn-primary">Close</button>
       </div>
     </div>
   </div>
