@@ -21,6 +21,12 @@ const readline = require('readline');
 const http = require('http');
 const crypto = require('crypto');
 const os = require('os');
+const { BrowserController, readImageFile } = require('./browser-tools');
+const browserController = new BrowserController({
+  enabled: process.env.BRIDGE_BROWSER_ENABLED !== '0',
+  allowExternalUrls: process.env.BRIDGE_BROWSER_ALLOW_EXTERNAL === '1',
+  resolution: process.env.BRIDGE_SCREENSHOT_RESOLUTION || '720p'
+});
 // Report the installed Bridge release (root package.json), not a hardcoded string.
 const BRIDGE_VERSION = (() => {
   for (const p of [path.join(__dirname, '..', 'package.json'), path.join(__dirname, 'package.json')]) {
@@ -598,7 +604,15 @@ let nextApprovalId = 1;
 if (typeof process.on === 'function') {
   process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'shutdown') { stopAllJobs(); process.exit(0); }
+    if (msg.type === 'shutdown') { stopAllJobs(); browserController.close().finally(() => process.exit(0)); return; }
+    if (msg.type === 'update-browser-settings') {
+      browserController.updateSettings({
+        enabled: msg.enabled,
+        allowExternalUrls: msg.allowExternalUrls,
+        resolution: msg.resolution
+      });
+      return;
+    }
     if (msg.type === 'set-approval-mode') {
       if (setApprovalMode(msg.mode)) { sendIpc({ type: 'approval-mode', mode: approvalMode }); }
       return;
@@ -1607,6 +1621,60 @@ const tools = [
       },
       required: ['path']
     }
+  },
+  {
+    name: 'read_image',
+    description: 'Reads a local image file (.png, .jpg, .jpeg, .webp, .gif, .bmp) inside the project and returns it as an image content block so you can inspect screenshots, mockups, or UI assets directly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Image path relative to the project root.'
+        }
+      },
+      required: ['path']
+    }
+  },
+  {
+    name: 'browser_navigate',
+    description: 'Opens a URL in a headless browser (Edge/Chrome via playwright-core) to inspect rendered web apps. Restricted to localhost/127.0.0.1 unless external URLs are enabled in Bridge Settings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'URL to open (e.g. http://localhost:3000).' },
+        waitUntil: { type: 'string', enum: ['load', 'domcontentloaded', 'networkidle'], default: 'load' }
+      },
+      required: ['url']
+    }
+  },
+  {
+    name: 'browser_screenshot',
+    description: 'Takes a screenshot of the current headless browser page (or navigates to a URL first) at the configured resolution (default 720p) and returns the PNG image.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Optional URL to navigate to before taking the screenshot.' },
+        fullPage: { type: 'boolean', description: 'Capture full scrollable page instead of viewport.', default: false },
+        selector: { type: 'string', description: 'Optional CSS selector to screenshot a specific element.' },
+        savePath: { type: 'string', description: 'Optional relative path in project to also save the PNG.' }
+      }
+    }
+  },
+  {
+    name: 'browser_interact',
+    description: 'Interacts with the headless browser page (click, fill, press, hover, wait_for_selector, eval, console_logs).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['click', 'fill', 'press', 'hover', 'wait_for_selector', 'eval', 'console_logs'] },
+        selector: { type: 'string', description: 'CSS selector for click/fill/press/hover/wait_for_selector.' },
+        text: { type: 'string', description: 'Text to type for fill.' },
+        key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape).' },
+        script: { type: 'string', description: 'JavaScript expression/body to evaluate in page context for eval.' }
+      },
+      required: ['action']
+    }
   }
 ];
 
@@ -1622,6 +1690,7 @@ const READ_ONLY_TOOLS = new Set([
   'list_directory',
   'read_file',
   'read_files',
+  'read_image',
   'search_files',
   'get_file_info'
 ]);
@@ -2639,6 +2708,26 @@ async function handleToolCall(name, args) {
       }, null, 2);
     }
 
+    case 'read_image': {
+      const resolved = validateAndResolve(args.path);
+      if (isSensitiveName(path.basename(resolved))) {
+        throw new Error(`Access denied for sensitive file: ${args.path}`);
+      }
+      return readImageFile(resolved, args.path);
+    }
+
+    case 'browser_navigate':
+      return await browserController.navigate(args || {});
+
+    case 'browser_screenshot':
+      return await browserController.screenshot({
+        ...(args || {}),
+        resolvePath: (rel) => validateAndResolve(rel)
+      });
+
+    case 'browser_interact':
+      return await browserController.interact(args || {});
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -2691,8 +2780,25 @@ async function processJsonRpcMessage(msg) {
       try { return text + contextCompactor.recordCall(name, toolArgs, text, isError); } catch (e) { return text; }
     };
     try {
-      const resultText = await handleToolCall(name, toolArgs);
-      const text = typeof resultText === 'string' ? resultText : JSON.stringify(resultText);
+      const resultValue = await handleToolCall(name, toolArgs);
+      if (resultValue && typeof resultValue === 'object' && Array.isArray(resultValue.__mcpContent)) {
+        const blocks = resultValue.__mcpContent.map((b) => ({ ...b }));
+        const notice = withContextNotice('', false);
+        if (notice) {
+          const textBlock = blocks.find((b) => b.type === 'text');
+          if (textBlock) textBlock.text += notice;
+          else blocks.push({ type: 'text', text: notice });
+        }
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: blocks,
+            isError: false
+          }
+        };
+      }
+      const text = typeof resultValue === 'string' ? resultValue : JSON.stringify(resultValue);
       return {
         jsonrpc: '2.0',
         id,

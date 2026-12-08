@@ -262,6 +262,21 @@
         </div>
 
         <div class="form-row">
+          <label for="setScreenshotRes">Headless Browser Screenshot Resolution</label>
+          <select id="setScreenshotRes" class="select-input">
+            <option value="720p">720p (1280×720) — Recommended Default</option>
+            <option value="1080p">1080p (1920×1080) — High Detail</option>
+            <option value="480p">480p (854×480) — Fast / Lightweight</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <label class="checkbox-label">
+            <input id="chkEnableBrowser" type="checkbox" /> Enable Headless Browser &amp; Screenshot Tools (Edge / Chrome)
+          </label>
+          <label class="checkbox-label">
+            <input id="chkAllowExternalUrls" type="checkbox" /> Allow Browser to visit external URLs (outside localhost)
+          </label>
           <label class="checkbox-label">
             <input id="chkAutoResume" type="checkbox" /> Automatically resume active instances on app launch
           </label>

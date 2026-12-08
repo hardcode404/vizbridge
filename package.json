@@ -88,5 +88,8 @@
       ],
       "icon": "images/bridge_logo.png"
     }
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2"
   }
 }

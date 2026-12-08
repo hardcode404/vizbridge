@@ -17,7 +17,10 @@ const DEFAULT_SETTINGS = {
   autoResumeOnBoot: true,
   tunnelHealthIntervalSec: 30,
   maxLogLines: 500,
-  notifyLinkRegen: true
+  notifyLinkRegen: true,
+  enableBrowserTool: true,
+  browserAllowExternalUrls: false,
+  screenshotResolution: '720p'
 };
 
 function getBridgeHomeDir(customDir) {
@@ -128,7 +131,12 @@ class InstanceManager extends EventEmitter {
       autoResumeOnBoot: raw.autoResumeOnBoot !== false,
       tunnelHealthIntervalSec: Math.min(3600, Math.max(0, Number.isFinite(Number(raw.tunnelHealthIntervalSec)) ? Number(raw.tunnelHealthIntervalSec) : DEFAULT_SETTINGS.tunnelHealthIntervalSec)),
       maxLogLines: Math.min(5000, Math.max(50, Number(raw.maxLogLines) || DEFAULT_SETTINGS.maxLogLines)),
-      notifyLinkRegen: raw.notifyLinkRegen !== false
+      notifyLinkRegen: raw.notifyLinkRegen !== false,
+      enableBrowserTool: raw.enableBrowserTool !== false,
+      browserAllowExternalUrls: Boolean(raw.browserAllowExternalUrls),
+      screenshotResolution: ['480p', '720p', '1080p'].includes(raw.screenshotResolution)
+        ? raw.screenshotResolution
+        : DEFAULT_SETTINGS.screenshotResolution
     };
   }
 
@@ -147,6 +155,16 @@ class InstanceManager extends EventEmitter {
       for (const id of this.instances.keys()) {
         this.setApprovalMode(id, this.settings.defaultApprovalMode);
       }
+    }
+    for (const inst of this.instances.values()) {
+      try {
+        inst.serverProcess?.send({
+          type: 'update-browser-settings',
+          enabled: this.settings.enableBrowserTool,
+          allowExternalUrls: this.settings.browserAllowExternalUrls,
+          resolution: this.settings.screenshotResolution
+        });
+      } catch (e) {}
     }
     this.emit('settings-updated', this.getSettings());
     return this.getSettings();
@@ -450,7 +468,10 @@ class InstanceManager extends EventEmitter {
         windowsHide: true,
         env: {
           ...process.env,
-          ELECTRON_RUN_AS_NODE: '1'
+          ELECTRON_RUN_AS_NODE: '1',
+          BRIDGE_BROWSER_ENABLED: this.settings.enableBrowserTool ? '1' : '0',
+          BRIDGE_BROWSER_ALLOW_EXTERNAL: this.settings.browserAllowExternalUrls ? '1' : '0',
+          BRIDGE_SCREENSHOT_RESOLUTION: this.settings.screenshotResolution
         }
       }
     );

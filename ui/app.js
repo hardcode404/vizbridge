@@ -437,6 +437,9 @@ el('btnOpenSettings').onclick = async () => {
   el('setBasePort').value = s.basePort || 3737;
   el('setHealthInterval').value = s.tunnelHealthIntervalSec ?? 30;
   el('setMaxLogs').value = s.maxLogLines || 500;
+  el('setScreenshotRes').value = s.screenshotResolution || '720p';
+  el('chkEnableBrowser').checked = s.enableBrowserTool !== false;
+  el('chkAllowExternalUrls').checked = Boolean(s.browserAllowExternalUrls);
   el('chkAutoResume').checked = s.autoResumeOnBoot !== false;
   el('chkNotifyRegen').checked = s.notifyLinkRegen !== false;
   el('chkApplyModeExisting').checked = false;
@@ -453,6 +456,9 @@ el('btnSaveSettings').onclick = async () => {
     basePort: Number(el('setBasePort').value) || 3737,
     tunnelHealthIntervalSec: Math.max(0, Number(el('setHealthInterval').value) || 0),
     maxLogLines: Number(el('setMaxLogs').value) || 500,
+    screenshotResolution: el('setScreenshotRes').value,
+    enableBrowserTool: el('chkEnableBrowser').checked,
+    browserAllowExternalUrls: el('chkAllowExternalUrls').checked,
     autoResumeOnBoot: el('chkAutoResume').checked,
     notifyLinkRegen: el('chkNotifyRegen').checked
   };
