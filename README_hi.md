@@ -1,37 +1,43 @@
 <div align="center">
 
-<img src="./images/bridge_logo.png" alt="Bridge Logo" width="520" />
+<img src="./images/vizbridge_logo.svg" alt="VizBridge Logo" width="128" />
 
-# Bridge
+# VizBridge
 
-**यूनिवर्सल लोकल-से-वेब AI कोडिंग हार्नेस**
+**विज़ुअल मल्टी-इंस्टेंस लोकल-से-वेब AI कोडिंग हार्नेस**
 
-[![npm version](https://img.shields.io/badge/npm-v1.2.1-D2FF00.svg?style=flat-square&logo=npm)](https://www.npmjs.com/package/@markmayandi/bridge)
+<sub><a href="https://github.com/Manimaran-tech/bridge">Manimaran-tech/bridge</a> से फ़ोर्क किया गया</sub>
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-green.svg?style=flat-square&logo=node.js)](https://nodejs.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/Manimaran-tech/bridge)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/hardcode404/vizbridge)
 
 <p align="center">
   <a href="./README.md">English</a> | <a href="./README_zh.md">简体中文</a> | <b>हिन्दी</b>
 </p>
 
 <p align="center">
-  मॉडल कॉन्टेक्स्ट प्रोटोकॉल (MCP) के ज़रिए अपने लोकल कोडबेस और डेवलपमेंट एनवायरनमेंट को कुछ ही सेकंड में Claude Web, ChatGPT, Gemini और DeepSeek से सुरक्षित रूप से जोड़ें।
-</p>
-
-<p align="center">
-  <img src="./images/bridge-demo.gif" alt="Bridge डेमो: इंस्टॉल करें, bridge चलाएँ, प्रोजेक्ट फ़ोल्डर चुनें, MCP URL पाएँ" width="820" />
-  <br />
-  <sub>इंस्टॉल करें → <code>bridge</code> चलाएँ → प्रोजेक्ट चुनें → अपना MCP URL कॉपी करें (<a href="./images/bridge-demo.mp4">MP4 वर्ज़न</a>)</sub>
+  मॉडल कॉन्टेक्स्ट प्रोटोकॉल (MCP) के ज़रिए अपने लोकल कोडबेस, हेडलेस ब्राउज़र और डेवलपमेंट एनवायरनमेंट को Gemini, Claude Web, ChatGPT और DeepSeek से सुरक्षित रूप से जोड़ें — मल्टी-इंस्टेंस डेस्कटॉप GUI, Tailscale Funnel और प्रति-संवाद रोलबैक के साथ।
 </p>
 
 ---
 
 </div>
 
+## VizBridge मुख्य विशेषताएँ
+
+VizBridge, [Bridge](https://github.com/Manimaran-tech/bridge) का फ़ोर्क है जिसमें मल्टी-इंस्टेंस Electron डेस्कटॉप GUI, मल्टी-फ़ोल्डर वर्कस्पेस, Tailscale Funnel, हेडलेस ब्राउज़र (`read_image` सहित), `check_diagnostics`, और प्रति-संवाद रोलबैक शामिल हैं।
+
+```bash
+npm install
+npm run gui
+npm run build:win
+```
+
+---
+
 <a id="quickstart"></a>
-## क्विकस्टार्ट
+## मूल Bridge CLI क्विकस्टार्ट
 
 ### 1. तुरंत चलाएँ (बिना इंस्टॉल किए)
 

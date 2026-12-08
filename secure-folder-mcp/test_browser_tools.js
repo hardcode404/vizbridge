@@ -19,8 +19,8 @@ test('RESOLUTION_PRESETS includes 480p, 720p, and 1080p', () => {
 });
 
 test('readImageFile returns MCP image + text content blocks for valid PNG', () => {
-  const logoPath = path.join(__dirname, '..', 'images', 'bridge_logo.png');
-  const res = readImageFile(logoPath, 'images/bridge_logo.png');
+  const logoPath = path.join(__dirname, '..', 'images', 'vizbridge_logo.png');
+  const res = readImageFile(logoPath, 'images/vizbridge_logo.png');
   assert.ok(Array.isArray(res.__mcpContent));
   assert.equal(res.__mcpContent[0].type, 'image');
   assert.equal(res.__mcpContent[0].mimeType, 'image/png');

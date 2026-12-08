@@ -1,36 +1,62 @@
 <div align="center">
 
-<img src="./images/bridge_logo.png" alt="Bridge Logo" width="520" />
+<img src="./images/vizbridge_logo.svg" alt="VizBridge Logo" width="128" />
 
-# Bridge
+# VizBridge
 
-**Universal Local-to-Web AI Coding Harness**
+**Visual Multi-Instance Local-to-Web AI Coding Harness**
 
-[![npm version](https://img.shields.io/badge/npm-v1.2.1-D2FF00.svg?style=flat-square&logo=npm)](https://www.npmjs.com/package/@markmayandi/bridge)
+<sub>Forked from <a href="https://github.com/Manimaran-tech/bridge">Manimaran-tech/bridge</a></sub>
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-green.svg?style=flat-square&logo=node.js)](https://nodejs.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/Manimaran-tech/bridge)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/hardcode404/vizbridge)
 
 <p align="center">
   <b>English</b> | <a href="./README_zh.md">简体中文</a> | <a href="./README_hi.md">हिन्दी</a>
 </p>
 
 <p align="center">
-  Securely connect your local codebases and development environments to Claude Web, ChatGPT, Gemini, and DeepSeek in seconds via the Model Context Protocol (MCP).
-</p>
-
-<p align="center">
-  <img src="./images/bridge-demo.gif" alt="Bridge demo: install, run bridge, pick a project folder, get the MCP URL" width="820" />
-  <br />
-  <sub>Install → run <code>bridge</code> → pick a project → copy your MCP URL (<a href="./images/bridge-demo.mp4">MP4 version</a>)</sub>
+  Securely connect your local codebases, headless browser, and development environments to Gemini, Claude Web, ChatGPT, and DeepSeek via the Model Context Protocol (MCP) — now with a multi-instance Electron desktop GUI, Tailscale Funnel support, and per-conversation rollback.
 </p>
 
 ---
 
 </div>
 
-## Quickstart
+## VizBridge Features
+
+VizBridge extends [Bridge](https://github.com/Manimaran-tech/bridge) into a visual desktop MCP workspace manager and upgraded coding harness:
+
+- **Multi-Instance & Multi-Folder Manager:** Run isolated MCP instances side-by-side (each with its own local port, auth token, and tunnel), and attach multiple workspace folders to a single instance so one permanent MCP URL can switch between projects.
+- **Cloudflare or Tailscale Funnel:** Choose between zero-setup **Cloudflare Quick Tunnels** or **Tailscale Funnel** for a permanent `https://<your-pc>.<tailnet>.ts.net` URL that never changes across restarts.
+- **Per-Conversation Rollback:** Tracks file edits per conversation so you can roll back an entire AI conversation or revert individual changes.
+- **Headless Browser & Visual Inspection:** Built-in `browser_navigate`, `browser_screenshot`, `browser_interact`, and `read_image` tools powered by installed Microsoft Edge / Google Chrome.
+- **Upgraded Coding Harness:** Includes workspace diagnostics (`check_diagnostics`), atomic multi-edit `edit_file`, regex `search_files`, and background job management.
+
+### Run or Build VizBridge Desktop (Windows `.exe`)
+
+```bash
+npm install
+npm run gui
+npm run build:win
+```
+
+Outputs `dist/VizBridge Setup 0.1.0.exe` (installer), `dist/VizBridge 0.1.0.exe` (portable), and `dist/win-unpacked/VizBridge.exe`.
+
+### Tailscale Funnel Setup (Permanent URLs)
+
+1. Install [Tailscale](https://tailscale.com/download) and sign in on your PC.
+2. Open the [Tailscale Admin Console → DNS](https://login.tailscale.com/admin/dns) and enable **MagicDNS** and **HTTPS Certificates**.
+3. In VizBridge, switch an instance's **Tunnel Provider** to **Tailscale Funnel (Permanent)** (or set it as default in **Settings**). Click **Guide** anytime to run a live status check or browse for `tailscale.exe`.
+4. On first run, if your tailnet needs Funnel enabled, VizBridge displays the activation link in the UI banner and Logs tab — open it once to enable Funnel.
+5. *(Windows permission tip)* If Windows denies Funnel access, run `tailscale set --operator=%USERNAME%` once in an Administrator terminal.
+
+---
+
+## Original Bridge CLI Quickstart
+
+> Below is the upstream [Bridge](https://github.com/Manimaran-tech/bridge) CLI & Docker documentation.
 
 ### 1. Instant Execution (Zero Install)
 

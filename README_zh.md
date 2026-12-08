@@ -1,36 +1,42 @@
 <div align="center">
 
-<img src="./images/bridge_logo.png" alt="Bridge Logo" width="520" />
+<img src="./images/vizbridge_logo.svg" alt="VizBridge Logo" width="128" />
 
-# Bridge
+# VizBridge
 
-**通用本地至 Web 端 AI 编程连接框架**
+**可视化多实例本地至 Web 端 AI 编程连接框架**
 
-[![npm version](https://img.shields.io/badge/npm-v1.0.10-D2FF00.svg?style=flat-square&logo=npm)](https://www.npmjs.com/package/@markmayandi/bridge)
+<sub>基于 <a href="https://github.com/Manimaran-tech/bridge">Manimaran-tech/bridge</a> 复刻开发</sub>
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-green.svg?style=flat-square&logo=node.js)](https://nodejs.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/Manimaran-tech/bridge)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/hardcode404/vizbridge)
 
 <p align="center">
   <a href="./README.md">English</a> | <b>简体中文</b> | <a href="./README_hi.md">हिन्दी</a>
 </p>
 
 <p align="center">
-  通过模型上下文协议 (Model Context Protocol, MCP)，秒级将您的本地代码库与开发环境安全直连至 Claude Web、ChatGPT、Gemini 和 DeepSeek。
-</p>
-
-<p align="center">
-  <img src="./images/bridge-demo.gif" alt="Bridge 演示：安装、运行 bridge、选择项目文件夹、获取 MCP URL" width="820" />
-  <br />
-  <sub>安装 → 运行 <code>bridge</code> → 选择项目 → 复制 MCP URL（<a href="./images/bridge-demo.mp4">MP4 版本</a>）</sub>
+  通过模型上下文协议 (MCP)，将本地代码库、无头浏览器与开发环境安全直连至 Gemini、Claude Web、ChatGPT 和 DeepSeek —— 提供 Electron 多实例桌面端、Tailscale Funnel 固定域名与按对话步骤回滚。
 </p>
 
 ---
 
 </div>
 
-## 快速开始
+## VizBridge 核心特性
+
+VizBridge 基于 [Bridge](https://github.com/Manimaran-tech/bridge) 复刻增强，提供 Electron 多实例桌面端、单实例多工作目录切换、Tailscale Funnel 固定域名、无头浏览器与 `read_image`、`check_diagnostics` 与按对话回滚。
+
+```bash
+npm install
+npm run gui
+npm run build:win
+```
+
+---
+
+## 原版 Bridge CLI 快速开始
 
 ### 1. 免安装即开即用（推荐）
 
