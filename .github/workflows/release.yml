@@ -21,7 +21,7 @@ jobs:
       - run: |
           node --test electron/instance-manager.test.js
           node --test secure-folder-mcp/test_browser_tools.js
-      - run: npm run build:win
+      - run: npm run build:win -- --publish never
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
