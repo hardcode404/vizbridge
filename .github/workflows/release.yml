@@ -17,8 +17,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
+      - run: npm install
       - run: |
           node --test electron/instance-manager.test.js
           node --test secure-folder-mcp/test_browser_tools.js
