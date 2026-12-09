@@ -4,7 +4,7 @@
 
 # VizBridge
 
-**Visual Multi-Instance Local-to-Web AI Coding Harness**
+**Desktop MCP Workspace Manager & Local Tunnel Bridge**
 
 <sub>Forked from <a href="https://github.com/Manimaran-tech/bridge">Manimaran-tech/bridge</a></sub>
 
@@ -13,29 +13,25 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/hardcode404/vizbridge)
 
 <p align="center">
-  <b>English</b> | <a href="./README_zh.md">简体中文</a> | <a href="./README_hi.md">हिन्दी</a>
-</p>
-
-<p align="center">
-  Securely connect your local codebases, headless browser, and development environments to Gemini, Claude Web, ChatGPT, and DeepSeek via the Model Context Protocol (MCP) — now with a multi-instance Electron desktop GUI, Tailscale Funnel support, and per-conversation rollback.
+  Expose your local project folders, terminal, headless browser, and local AI/MCP tools to ChatGPT, Claude, Gemini, and DeepSeek over a single MCP URL.
 </p>
 
 ---
 
 </div>
 
-## VizBridge Features
+## What VizBridge Adds
 
-VizBridge extends [Bridge](https://github.com/Manimaran-tech/bridge) into a visual desktop MCP workspace manager and upgraded coding harness:
+VizBridge builds on [Bridge](https://github.com/Manimaran-tech/bridge) with a desktop app and a few practical upgrades for day-to-day work:
 
-- **Multi-Instance & Multi-Folder Manager:** Run isolated MCP instances side-by-side (each with its own local port, auth token, and tunnel), and attach multiple workspace folders to a single instance so one permanent MCP URL can switch between projects.
-- **Cloudflare or Tailscale Funnel:** Choose between zero-setup **Cloudflare Quick Tunnels** or **Tailscale Funnel** for a permanent `https://<your-pc>.<tailnet>.ts.net` URL that never changes across restarts.
-- **Per-Conversation Rollback:** Tracks file edits per conversation so you can roll back an entire AI conversation or revert individual changes.
-- **Headless Browser & Visual Inspection:** Built-in `browser_navigate`, `browser_screenshot`, `browser_interact`, and `read_image` tools powered by installed Microsoft Edge / Google Chrome.
-- **External MCPs & Local LLM Hub:** Connect VizBridge to local MCP servers (such as `blender-mcp` via stdio or local HTTP/SSE MCPs) and local OpenAI-compatible LLM endpoints (`llama.cpp`, Unsloth, Strata Engine, Ollama, LM Studio) at any custom local address, with **Direct** or **On-Demand Proxy** tool exposure and live **Test Connection**.
-- **Upgraded Coding Harness:** Includes workspace diagnostics (`check_diagnostics`), atomic multi-edit `edit_file`, regex `search_files`, `initialize` instructions delivery, non-interactive hang prevention, and background job management.
+- **Multiple Instances & Folders:** Run separate MCP servers side-by-side (each with its own port, auth token, and tunnel), or attach multiple folders to one instance and switch projects without changing your MCP URL.
+- **Cloudflare or Tailscale Funnel:** Use Cloudflare Quick Tunnels for quick one-off links, or Tailscale Funnel if you want a permanent `https://<your-pc>.<tailnet>.ts.net` URL that stays the same after restarts.
+- **Per-Chat Rollback:** Edits are tracked per conversation, so you can undo a whole chat's changes or roll back to a specific step.
+- **Headless Browser & Screenshots:** Uses your installed Edge or Chrome to open local pages, click/type, and take screenshots (`browser_navigate`, `browser_screenshot`, `browser_interact`, `read_image`).
+- **External MCPs & Local LLMs:** Connect other local MCP servers (like `blender-mcp` over stdio, or local HTTP/SSE MCPs) and local OpenAI-compatible LLM servers (`llama.cpp`, Unsloth, Strata Engine, Ollama, LM Studio) at any local URL. You can expose their tools directly or behind an on-demand proxy, and test connections right from the UI.
+- **Smoother Agent Runs:** Includes `check_diagnostics`, multi-edit `edit_file`, regex `search_files`, background job controls, and clearer MCP instructions to cut down on stuck commands and repeated approval prompts.
 
-### Run or Build VizBridge Desktop (Windows `.exe`)
+### Running or Building on Windows
 
 ```bash
 npm install
@@ -43,15 +39,15 @@ npm run gui
 npm run build:win
 ```
 
-Outputs `dist/VizBridge Setup 0.1.1.exe` (installer), `dist/VizBridge 0.1.1.exe` (portable), and `dist/win-unpacked/VizBridge.exe`.
+`npm run build:win` outputs `dist/VizBridge Setup 0.1.1.exe`, `dist/VizBridge 0.1.1.exe` (portable), and `dist/win-unpacked/VizBridge.exe`.
 
-### Tailscale Funnel Setup (Permanent URLs)
+### Tailscale Funnel Setup (Optional)
 
-1. Install [Tailscale](https://tailscale.com/download) and sign in on your PC.
-2. Open the [Tailscale Admin Console → DNS](https://login.tailscale.com/admin/dns) and enable **MagicDNS** and **HTTPS Certificates**.
-3. In VizBridge, switch an instance's **Tunnel Provider** to **Tailscale Funnel (Permanent)** (or set it as default in **Settings**). Click **Guide** anytime to run a live status check or browse for `tailscale.exe`.
-4. On first run, if your tailnet needs Funnel enabled, VizBridge displays the activation link in the UI banner and Logs tab — open it once to enable Funnel.
-5. *(Windows permission tip)* If Windows denies Funnel access, run `tailscale set --operator=%USERNAME%` once in an Administrator terminal.
+1. Install [Tailscale](https://tailscale.com/download) and sign in.
+2. In the [Tailscale Admin Console → DNS](https://login.tailscale.com/admin/dns), turn on **MagicDNS** and **HTTPS Certificates**.
+3. In VizBridge, set an instance's tunnel provider to **Tailscale Funnel (Permanent)** (or set it as the default in **Settings**). Use **Guide** if you need to check status or point VizBridge to `tailscale.exe`.
+4. The first time you start Funnel, VizBridge will show an activation link if your tailnet still needs Funnel enabled—open it once in your browser.
+5. On Windows, if Tailscale returns a permission error, run `tailscale set --operator=%USERNAME%` once in an Administrator terminal.
 
 ---
 
