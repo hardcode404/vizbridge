@@ -26,7 +26,7 @@
 
 ## VizBridge मुख्य विशेषताएँ
 
-VizBridge, [Bridge](https://github.com/Manimaran-tech/bridge) का फ़ोर्क है जिसमें मल्टी-इंस्टेंस Electron डेस्कटॉप GUI, मल्टी-फ़ोल्डर वर्कस्पेस, Tailscale Funnel, हेडलेस ब्राउज़र (`read_image` सहित), `check_diagnostics`, और प्रति-संवाद रोलबैक शामिल हैं।
+VizBridge, [Bridge](https://github.com/Manimaran-tech/bridge) का फ़ोर्क है जिसमें मल्टी-इंस्टेंस Electron डेस्कटॉप GUI, मल्टी-फ़ोल्डर वर्कस्पेस, Tailscale Funnel, **बाहरी MCP और लोकल LLM हब** (`blender-mcp`, stdio/HTTP MCP तथा `llama.cpp` / Unsloth / Strata Engine / Ollama कस्टम लोकल URL सपोर्ट), हेडलेस ब्राउज़र (`read_image` सहित), `check_diagnostics`, और प्रति-संवाद रोलबैक शामिल हैं।
 
 ```bash
 npm install

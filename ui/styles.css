@@ -993,3 +993,59 @@ code, input[type="text"], .logs-container {
   z-index: 200;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
+
+.ext-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ext-editor-box {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.ext-editor-box .form-grid > .form-row {
+  min-width: 0;
+}
+
+.ext-editor-box .select-input,
+.ext-editor-box .text-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ext-editor-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--volt);
+  margin-bottom: 8px;
+}
+
+.ext-test-status {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  word-break: break-word;
+}
+
+.ext-test-status.ok {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.ext-test-status.err {
+  border-color: var(--red);
+  color: var(--red);
+}

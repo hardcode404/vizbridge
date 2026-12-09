@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   getSettings: () => ipcRenderer.invoke('bridge:get-settings'),
   updateSettings: (patch, applyModeToExisting = false) =>
     ipcRenderer.invoke('bridge:update-settings', { patch, applyModeToExisting }),
+  testExternalMcp: (config) => ipcRenderer.invoke('bridge:test-external-mcp', config),
 
   onInstanceUpdated: (cb) => {
     const handler = (_e, data) => cb(data);

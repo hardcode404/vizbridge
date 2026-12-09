@@ -16,6 +16,7 @@ const {
   getTailscaleStatus,
   createTailscaleTunnelManager
 } = require('../tailscale-tunnel');
+const { sanitizeExternalMcps, testExternalMcpConfig } = require('../secure-folder-mcp/mcp-hub');
 
 const DEFAULT_SETTINGS = {
   defaultApprovalMode: 'default',
@@ -30,7 +31,8 @@ const DEFAULT_SETTINGS = {
   minimizeToTray: false,
   enableBrowserTool: true,
   browserAllowExternalUrls: false,
-  screenshotResolution: '720p'
+  screenshotResolution: '720p',
+  externalMcps: []
 };
 
 function getBridgeHomeDir(customDir) {
@@ -150,12 +152,17 @@ class InstanceManager extends EventEmitter {
       browserAllowExternalUrls: Boolean(raw.browserAllowExternalUrls),
       screenshotResolution: ['480p', '720p', '1080p'].includes(raw.screenshotResolution)
         ? raw.screenshotResolution
-        : DEFAULT_SETTINGS.screenshotResolution
+        : DEFAULT_SETTINGS.screenshotResolution,
+      externalMcps: sanitizeExternalMcps(raw.externalMcps || [])
     };
   }
 
   getSettings() {
     return { ...this.settings };
+  }
+
+  async testExternalMcp(config) {
+    return await testExternalMcpConfig(config);
   }
 
   updateSettings(patch = {}, { applyModeToExisting = false } = {}) {
@@ -181,6 +188,10 @@ class InstanceManager extends EventEmitter {
         inst.serverProcess?.send({
           type: 'update-harness-settings',
           autoCheckpointSec: this.settings.autoCheckpointSec
+        });
+        inst.serverProcess?.send({
+          type: 'update-external-mcps',
+          externalMcps: this.settings.externalMcps || []
         });
       } catch (e) {}
     }
@@ -533,7 +544,8 @@ class InstanceManager extends EventEmitter {
           BRIDGE_BROWSER_ALLOW_EXTERNAL: this.settings.browserAllowExternalUrls ? '1' : '0',
           BRIDGE_SCREENSHOT_RESOLUTION: this.settings.screenshotResolution,
           BRIDGE_AUTO_CHECKPOINT_SEC: String(this.settings.autoCheckpointSec),
-          BRIDGE_FOLDERS: JSON.stringify(inst.config.folders || [inst.config.projectDir])
+          BRIDGE_FOLDERS: JSON.stringify(inst.config.folders || [inst.config.projectDir]),
+          BRIDGE_EXTERNAL_MCPS: JSON.stringify(this.settings.externalMcps || [])
         }
       }
     );

@@ -223,6 +223,10 @@ function registerIpcHandlers() {
     syncTrayState();
     return updated;
   });
+
+  ipcMain.handle('bridge:test-external-mcp', async (_event, config) => {
+    return await instanceManager.testExternalMcp(config);
+  });
 }
 
 app.whenReady().then(async () => {

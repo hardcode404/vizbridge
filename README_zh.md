@@ -26,7 +26,7 @@
 
 ## VizBridge 核心特性
 
-VizBridge 基于 [Bridge](https://github.com/Manimaran-tech/bridge) 复刻增强，提供 Electron 多实例桌面端、单实例多工作目录切换、Tailscale Funnel 固定域名、无头浏览器与 `read_image`、`check_diagnostics` 与按对话回滚。
+VizBridge 基于 [Bridge](https://github.com/Manimaran-tech/bridge) 复刻增强，提供 Electron 多实例桌面端、单实例多工作目录切换、Tailscale Funnel 固定域名、**外部 MCP 与本地 LLM 网关**（支持 `blender-mcp`、stdio/HTTP MCP 及 `llama.cpp` / Unsloth / Strata Engine / Ollama 自定义本地地址）、无头浏览器与 `read_image`、`check_diagnostics` 与按对话回滚。
 
 ```bash
 npm install

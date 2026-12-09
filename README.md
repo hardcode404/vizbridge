@@ -32,7 +32,8 @@ VizBridge extends [Bridge](https://github.com/Manimaran-tech/bridge) into a visu
 - **Cloudflare or Tailscale Funnel:** Choose between zero-setup **Cloudflare Quick Tunnels** or **Tailscale Funnel** for a permanent `https://<your-pc>.<tailnet>.ts.net` URL that never changes across restarts.
 - **Per-Conversation Rollback:** Tracks file edits per conversation so you can roll back an entire AI conversation or revert individual changes.
 - **Headless Browser & Visual Inspection:** Built-in `browser_navigate`, `browser_screenshot`, `browser_interact`, and `read_image` tools powered by installed Microsoft Edge / Google Chrome.
-- **Upgraded Coding Harness:** Includes workspace diagnostics (`check_diagnostics`), atomic multi-edit `edit_file`, regex `search_files`, and background job management.
+- **External MCPs & Local LLM Hub:** Connect VizBridge to local MCP servers (such as `blender-mcp` via stdio or local HTTP/SSE MCPs) and local OpenAI-compatible LLM endpoints (`llama.cpp`, Unsloth, Strata Engine, Ollama, LM Studio) at any custom local address, with **Direct** or **On-Demand Proxy** tool exposure and live **Test Connection**.
+- **Upgraded Coding Harness:** Includes workspace diagnostics (`check_diagnostics`), atomic multi-edit `edit_file`, regex `search_files`, `initialize` instructions delivery, non-interactive hang prevention, and background job management.
 
 ### Run or Build VizBridge Desktop (Windows `.exe`)
 
@@ -42,7 +43,7 @@ npm run gui
 npm run build:win
 ```
 
-Outputs `dist/VizBridge Setup 0.1.0.exe` (installer), `dist/VizBridge 0.1.0.exe` (portable), and `dist/win-unpacked/VizBridge.exe`.
+Outputs `dist/VizBridge Setup 0.1.1.exe` (installer), `dist/VizBridge 0.1.1.exe` (portable), and `dist/win-unpacked/VizBridge.exe`.
 
 ### Tailscale Funnel Setup (Permanent URLs)
 

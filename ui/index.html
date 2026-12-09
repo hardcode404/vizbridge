@@ -26,6 +26,9 @@
         <button id="btnAddFolder" class="btn btn-primary btn-full">
           <span>+ Add Folder</span>
         </button>
+        <button id="btnOpenExternalMcps" class="btn btn-secondary btn-full" style="margin-top: 6px;">
+          <span>🔌 External MCPs &amp; Local LLMs</span>
+        </button>
       </div>
 
       <div class="sidebar-section-label">
@@ -429,6 +432,111 @@
         <button id="btnCmdLogStop" type="button" class="btn btn-danger hidden">Stop Command</button>
         <button id="btnCmdLogCopy" type="button" class="btn btn-secondary">Copy Log</button>
         <button id="btnCmdLogClose" type="button" class="btn btn-primary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: External MCPs & Local LLMs -->
+  <div id="externalMcpsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>External MCPs &amp; Local LLM Endpoints</h3>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-bottom: 10px;">
+          Connect VizBridge to local MCP servers (e.g. Blender MCP) or local OpenAI-compatible LLM servers (llama.cpp, Unsloth, Strata Engine, Ollama, LM Studio). Remote AI clients will access them through your VizBridge URL.
+        </p>
+
+        <div class="ext-presets-row">
+          <span class="muted" style="font-size: 11.5px; font-weight: 600;">Quick Add:</span>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="llamacpp">+ llama.cpp</button>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="unsloth">+ Unsloth / Strata</button>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="ollama">+ Ollama</button>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="blender">+ Blender MCP</button>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="custom-http">+ Custom HTTP MCP</button>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="custom-stdio">+ Custom Stdio MCP</button>
+        </div>
+
+        <div id="extMcpList" class="list-container" style="margin-top: 10px; max-height: 220px; overflow-y: auto;"></div>
+
+        <div id="extMcpEditor" class="ext-editor-box hidden">
+          <div class="ext-editor-title" id="extMcpEditorTitle">Add Connector</div>
+          <div class="form-grid" style="grid-template-columns: 1fr 1fr;">
+            <div class="form-row">
+              <label for="extName">Display Name</label>
+              <input id="extName" type="text" class="text-input" placeholder="e.g. llama.cpp Local" />
+            </div>
+            <div class="form-row">
+              <label for="extId">Tool Prefix ID (lowercase)</label>
+              <input id="extId" type="text" class="text-input" placeholder="e.g. llamacpp" />
+            </div>
+          </div>
+
+          <div class="form-grid" style="grid-template-columns: 1fr 1fr; margin-top: 8px;">
+            <div class="form-row">
+              <label for="extTransport">Connector Type</label>
+              <select id="extTransport" class="select-input">
+                <option value="openai-http">Local LLM (OpenAI HTTP: llama.cpp / Unsloth / Strata)</option>
+                <option value="stdio">Local MCP Process (stdio: Blender MCP, Python/Node)</option>
+                <option value="http">Local MCP Server (Streamable HTTP / SSE)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="extMode">Tool Exposure Mode</label>
+              <select id="extMode" class="select-input">
+                <option value="direct">Direct Tools (prefix_toolname)</option>
+                <option value="proxy">On-Demand Proxy (saves LLM context)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="extHttpFields" style="margin-top: 8px;">
+            <div class="form-row">
+              <label for="extUrl">Local Server URL</label>
+              <input id="extUrl" type="text" class="text-input" placeholder="http://127.0.0.1:8080/v1" />
+            </div>
+            <div class="form-grid" style="grid-template-columns: 1fr 1fr 100px; margin-top: 8px;">
+              <div class="form-row" id="extModelRow">
+                <label for="extModel">Model Name (optional)</label>
+                <input id="extModel" type="text" class="text-input" placeholder="Auto-detect from /models" />
+              </div>
+              <div class="form-row">
+                <label for="extApiKey">API Key / Token (optional)</label>
+                <input id="extApiKey" type="password" class="text-input" placeholder="Leave blank if local" />
+              </div>
+              <div class="form-row">
+                <label for="extTimeout">Timeout (s)</label>
+                <input id="extTimeout" type="number" min="5" max="600" value="120" class="text-input" />
+              </div>
+            </div>
+          </div>
+
+          <div id="extStdioFields" class="hidden" style="margin-top: 8px;">
+            <div class="form-grid" style="grid-template-columns: 180px 1fr;">
+              <div class="form-row">
+                <label for="extCommand">Command</label>
+                <input id="extCommand" type="text" class="text-input" placeholder="uvx" />
+              </div>
+              <div class="form-row">
+                <label for="extArgs">Arguments</label>
+                <input id="extArgs" type="text" class="text-input" placeholder="blender-mcp" />
+              </div>
+            </div>
+          </div>
+
+          <div id="extMcpTestStatus" class="ext-test-status hidden"></div>
+
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px;">
+            <button id="btnTestExtMcp" type="button" class="btn btn-secondary btn-sm">Test Connection</button>
+            <div style="display: flex; gap: 8px;">
+              <button id="btnCancelExtEdit" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+              <button id="btnSaveExtEdit" type="button" class="btn btn-primary btn-sm">Save Connector</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCloseExtMcps" type="button" class="btn btn-primary">Done</button>
       </div>
     </div>
   </div>

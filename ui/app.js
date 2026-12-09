@@ -890,3 +890,234 @@ window.bridgeApi.onGlobalStatus((msg) => {
   }
   renderAll();
 })();
+
+// ==========================================
+// External MCPs & Local LLM Hub Modal
+// ==========================================
+let extMcpsCache = [];
+let editingExtIndex = -1;
+
+const EXT_PRESETS = {
+  llamacpp: {
+    name: 'llama.cpp Server',
+    id: 'llamacpp',
+    transport: 'openai-http',
+    mode: 'direct',
+    url: 'http://127.0.0.1:8080/v1',
+    model: '',
+    apiKey: '',
+    timeoutSec: 120
+  },
+  unsloth: {
+    name: 'Unsloth / Strata Engine',
+    id: 'local_llm',
+    transport: 'openai-http',
+    mode: 'direct',
+    url: 'http://127.0.0.1:8000/v1',
+    model: '',
+    apiKey: '',
+    timeoutSec: 120
+  },
+  ollama: {
+    name: 'Ollama Local',
+    id: 'ollama',
+    transport: 'openai-http',
+    mode: 'direct',
+    url: 'http://127.0.0.1:11434/v1',
+    model: '',
+    apiKey: '',
+    timeoutSec: 120
+  },
+  blender: {
+    name: 'Blender MCP',
+    id: 'blender',
+    transport: 'stdio',
+    mode: 'direct',
+    command: 'uvx',
+    args: ['blender-mcp'],
+    timeoutSec: 120
+  },
+  'custom-http': {
+    name: 'Local HTTP MCP',
+    id: 'local_mcp',
+    transport: 'http',
+    mode: 'direct',
+    url: 'http://127.0.0.1:3800/mcp',
+    apiKey: '',
+    timeoutSec: 120
+  },
+  'custom-stdio': {
+    name: 'Local Stdio MCP',
+    id: 'custom_mcp',
+    transport: 'stdio',
+    mode: 'direct',
+    command: 'node',
+    args: [],
+    timeoutSec: 120
+  }
+};
+
+function syncExtTransportFields() {
+  const tr = el('extTransport').value;
+  el('extHttpFields').classList.toggle('hidden', tr === 'stdio');
+  el('extStdioFields').classList.toggle('hidden', tr !== 'stdio');
+  el('extModelRow').classList.toggle('hidden', tr !== 'openai-http');
+}
+
+function readExtEditorConfig() {
+  const transport = el('extTransport').value;
+  const rawArgs = el('extArgs').value.trim();
+  return {
+    name: el('extName').value.trim() || el('extId').value.trim() || 'External MCP',
+    id: el('extId').value.trim() || el('extName').value.trim() || 'mcp',
+    transport,
+    mode: el('extMode').value === 'proxy' ? 'proxy' : 'direct',
+    enabled: editingExtIndex >= 0 ? extMcpsCache[editingExtIndex].enabled !== false : true,
+    url: el('extUrl').value.trim(),
+    model: el('extModel').value.trim(),
+    apiKey: el('extApiKey').value.trim(),
+    timeoutSec: Math.max(5, Math.min(600, Number(el('extTimeout').value) || 120)),
+    command: el('extCommand').value.trim(),
+    args: rawArgs
+  };
+}
+
+function openExtEditor(cfg, index = -1) {
+  editingExtIndex = index;
+  el('extMcpEditorTitle').textContent = index >= 0 ? `Edit Connector: ${cfg.name}` : `Add Connector: ${cfg.name || 'New'}`;
+  el('extName').value = cfg.name || '';
+  el('extId').value = cfg.id || '';
+  el('extTransport').value = cfg.transport || 'openai-http';
+  el('extMode').value = cfg.mode === 'proxy' ? 'proxy' : 'direct';
+  el('extUrl').value = cfg.url || '';
+  el('extModel').value = cfg.model || '';
+  el('extApiKey').value = cfg.apiKey || '';
+  el('extTimeout').value = cfg.timeoutSec || 120;
+  el('extCommand').value = cfg.command || '';
+  el('extArgs').value = Array.isArray(cfg.args) ? cfg.args.join(' ') : (cfg.args || '');
+  el('extMcpTestStatus').className = 'ext-test-status hidden';
+  el('extMcpTestStatus').textContent = '';
+  syncExtTransportFields();
+  el('extMcpEditor').classList.remove('hidden');
+}
+
+function renderExtMcpList() {
+  const listEl = el('extMcpList');
+  listEl.innerHTML = '';
+  if (!extMcpsCache.length) {
+    listEl.innerHTML = '<div class="empty-list">No external MCPs or local LLMs configured yet. Use Quick Add above to connect llama.cpp, Unsloth, Strata, or Blender MCP.</div>';
+    return;
+  }
+
+  extMcpsCache.forEach((cfg, idx) => {
+    const row = document.createElement('div');
+    row.className = 'list-row';
+    const targetDesc = cfg.transport === 'stdio'
+      ? `${cfg.command} ${(cfg.args || []).join(' ')}`.trim()
+      : (cfg.url || '(no URL)');
+
+    const main = document.createElement('div');
+    main.className = 'list-row-main';
+    main.innerHTML = `
+      <div class="list-row-title">
+        <strong>${escapeHtml(cfg.name)}</strong>
+        <span class="badge">${escapeHtml(cfg.id)}</span>
+        <span class="badge">${escapeHtml(cfg.transport)}</span>
+        <span class="badge">${escapeHtml(cfg.mode)}</span>
+        ${cfg.enabled === false ? '<span class="badge">disabled</span>' : ''}
+      </div>
+      <div class="list-row-sub">${escapeHtml(targetDesc)}</div>
+    `;
+
+    const actions = document.createElement('div');
+    actions.className = 'list-row-actions';
+
+    const btnToggle = document.createElement('button');
+    btnToggle.className = 'btn btn-ghost btn-xs';
+    btnToggle.textContent = cfg.enabled === false ? 'Enable' : 'Disable';
+    btnToggle.onclick = async () => {
+      extMcpsCache[idx].enabled = cfg.enabled === false;
+      const updated = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
+      extMcpsCache = updated.externalMcps || [];
+      renderExtMcpList();
+    };
+
+    const btnEdit = document.createElement('button');
+    btnEdit.className = 'btn btn-secondary btn-xs';
+    btnEdit.textContent = 'Edit';
+    btnEdit.onclick = () => openExtEditor(cfg, idx);
+
+    const btnDel = document.createElement('button');
+    btnDel.className = 'btn btn-danger-outline btn-xs';
+    btnDel.textContent = 'Remove';
+    btnDel.onclick = async () => {
+      extMcpsCache.splice(idx, 1);
+      const updated = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
+      extMcpsCache = updated.externalMcps || [];
+      renderExtMcpList();
+      showToast(`Removed ${cfg.name}`);
+    };
+
+    actions.append(btnToggle, btnEdit, btnDel);
+    row.append(main, actions);
+    listEl.appendChild(row);
+  });
+}
+
+el('btnOpenExternalMcps').onclick = async () => {
+  const s = await window.bridgeApi.getSettings();
+  extMcpsCache = Array.isArray(s.externalMcps) ? s.externalMcps.map((x) => ({ ...x })) : [];
+  el('extMcpEditor').classList.add('hidden');
+  renderExtMcpList();
+  el('externalMcpsModal').classList.remove('hidden');
+};
+
+el('btnCloseExtMcps').onclick = () => {
+  el('externalMcpsModal').classList.add('hidden');
+};
+
+el('extTransport').onchange = syncExtTransportFields;
+
+document.querySelectorAll('.ext-preset-btn').forEach((btn) => {
+  btn.onclick = () => {
+    const preset = EXT_PRESETS[btn.dataset.preset];
+    if (preset) openExtEditor({ ...preset }, -1);
+  };
+});
+
+el('btnCancelExtEdit').onclick = () => {
+  el('extMcpEditor').classList.add('hidden');
+  editingExtIndex = -1;
+};
+
+el('btnTestExtMcp').onclick = async () => {
+  const statusEl = el('extMcpTestStatus');
+  statusEl.className = 'ext-test-status';
+  statusEl.textContent = 'Testing connection...';
+  statusEl.classList.remove('hidden');
+  const res = await window.bridgeApi.testExternalMcp(readExtEditorConfig());
+  if (res && res.ok) {
+    const toolNames = (res.tools || []).map((t) => t.name).join(', ');
+    const modelInfo = res.models && res.models.length ? ` | Models: ${res.models.join(', ')}` : '';
+    statusEl.className = 'ext-test-status ok';
+    statusEl.textContent = `Connected! Tools (${(res.tools || []).length}): ${toolNames || 'none'}${modelInfo}`;
+  } else {
+    statusEl.className = 'ext-test-status err';
+    statusEl.textContent = `Connection failed: ${(res && res.error) || 'Unknown error'}`;
+  }
+};
+
+el('btnSaveExtEdit').onclick = async () => {
+  const cfg = readExtEditorConfig();
+  if (editingExtIndex >= 0) {
+    extMcpsCache[editingExtIndex] = cfg;
+  } else {
+    extMcpsCache.push(cfg);
+  }
+  const updated = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
+  extMcpsCache = updated.externalMcps || [];
+  el('extMcpEditor').classList.add('hidden');
+  editingExtIndex = -1;
+  renderExtMcpList();
+  showToast(`Saved ${cfg.name} (live-reloaded to running instances)`);
+};
