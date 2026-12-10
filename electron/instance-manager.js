@@ -65,8 +65,8 @@ const DEFAULT_SETTINGS = {
 
 function loadDefaultBrandIconDataUri() {
   for (const p of [
-    path.join(__dirname, '..', 'images', 'vizbridge_logo.svg'),
-    path.join(__dirname, '..', 'images', 'vizbridge_logo.png')
+    path.join(__dirname, '..', 'images', 'vizbridge_logo.png'),
+    path.join(__dirname, '..', 'images', 'vizbridge_logo.svg')
   ]) {
     try {
       if (fs.existsSync(p)) {
@@ -354,7 +354,14 @@ class InstanceManager extends EventEmitter {
           latestCheckpointId: c.latestCheckpointId || '',
           latestShortId: c.latestShortId || '',
           legacyIds: Array.isArray(c.legacyIds) ? c.legacyIds : [],
-          summaryPreview: c.summaryPreview || ''
+          summaryPreview: c.summaryPreview || '',
+          contextUsage: c.contextUsage && typeof c.contextUsage === 'object'
+            ? {
+                tokens: Math.max(0, Number(c.contextUsage.tokens) || 0),
+                calls: Math.max(0, Number(c.contextUsage.calls) || 0),
+                lastCallAt: Number(c.contextUsage.lastCallAt) || 0
+              }
+            : { tokens: 0, calls: 0, lastCallAt: 0 }
         });
       }
     } catch (e) {}
@@ -374,7 +381,14 @@ class InstanceManager extends EventEmitter {
         latestCheckpointId: c.latestCheckpointId || '',
         latestShortId: c.latestShortId || '',
         legacyIds: Array.isArray(c.legacyIds) ? c.legacyIds : [],
-        summaryPreview: c.summaryPreview || ''
+        summaryPreview: c.summaryPreview || '',
+        contextUsage: c.contextUsage
+          ? {
+              tokens: Math.max(0, Number(c.contextUsage.tokens) || 0),
+              calls: Math.max(0, Number(c.contextUsage.calls) || 0),
+              lastCallAt: Number(c.contextUsage.lastCallAt) || 0
+            }
+          : { tokens: 0, calls: 0, lastCallAt: 0 }
       }));
       fs.writeFileSync(
         this._getConversationsFile(inst.config.id),
@@ -559,6 +573,18 @@ class InstanceManager extends EventEmitter {
       folders.unshift(primaryDir);
     }
 
+    const pinnedList = [];
+    if (Array.isArray(cfg.pinnedConversationIds)) {
+      for (const pid of cfg.pinnedConversationIds) {
+        const clean = String(pid || '').trim();
+        if (clean && !pinnedList.includes(clean)) pinnedList.push(clean);
+      }
+    }
+    const legacyPin = String(cfg.pinnedConversationId || '').trim();
+    if (legacyPin && !pinnedList.includes(legacyPin)) {
+      pinnedList.push(legacyPin);
+    }
+
     const config = {
       id: String(cfg.id),
       name: String(cfg.name || path.basename(cfg.projectDir) || 'VizBridge'),
@@ -573,7 +599,8 @@ class InstanceManager extends EventEmitter {
       tunnelToken: String(cfg.tunnelToken || ''),
       fixedPublicUrl: String(cfg.fixedPublicUrl || ''),
       lastPublicUrl: String(cfg.lastPublicUrl || ''),
-      pinnedConversationId: String(cfg.pinnedConversationId || ''),
+      pinnedConversationIds: pinnedList,
+      pinnedConversationId: pinnedList[0] || '',
       allowedCommands: Array.isArray(cfg.allowedCommands) ? cfg.allowedCommands.filter((s) => typeof s === 'string' && s.trim()) : [],
       customInstructions: Array.isArray(cfg.customInstructions)
         ? cfg.customInstructions.filter((x) => x && typeof x === 'object' && x.id).map((x) => ({
@@ -635,7 +662,10 @@ class InstanceManager extends EventEmitter {
       if (!cpByConv.has(cp.conversationId)) cpByConv.set(cp.conversationId, []);
       cpByConv.get(cp.conversationId).push(cp);
     }
-    const pinnedId = c.pinnedConversationId || '';
+    const pinnedIds = Array.isArray(c.pinnedConversationIds)
+      ? c.pinnedConversationIds.filter((pid) => inst.conversations.has(pid))
+      : (c.pinnedConversationId && inst.conversations.has(c.pinnedConversationId) ? [c.pinnedConversationId] : []);
+    const pinnedSet = new Set(pinnedIds);
     const conversationsList = Array.from(inst.conversations.values())
       .map((conv) => {
         const linked = cpByConv.get(conv.id) || [];
@@ -649,8 +679,8 @@ class InstanceManager extends EventEmitter {
         };
       })
       .sort((a, b) => {
-        const aPin = pinnedId && a.id === pinnedId ? 1 : 0;
-        const bPin = pinnedId && b.id === pinnedId ? 1 : 0;
+        const aPin = pinnedSet.has(a.id) ? 1 : 0;
+        const bPin = pinnedSet.has(b.id) ? 1 : 0;
         if (aPin !== bPin) return bPin - aPin;
         return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
       });
@@ -675,7 +705,8 @@ class InstanceManager extends EventEmitter {
       tunnelMode: c.tunnelMode,
       fixedPublicUrl: c.fixedPublicUrl,
       lastPublicUrl: c.lastPublicUrl,
-      pinnedConversationId: c.pinnedConversationId || '',
+      pinnedConversationIds: pinnedIds,
+      pinnedConversationId: pinnedIds[0] || '',
       allowedCommands: Array.isArray(c.allowedCommands) ? c.allowedCommands : [],
       customInstructions: Array.isArray(c.customInstructions) ? c.customInstructions : [],
       autoStart: c.autoStart,
@@ -889,7 +920,8 @@ class InstanceManager extends EventEmitter {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
           BRIDGE_HOME_DIR: this.bridgeHomeDir,
-          BRIDGE_PINNED_CONVERSATION: inst.config.pinnedConversationId || '',
+          BRIDGE_PINNED_CONVERSATIONS: JSON.stringify(inst.config.pinnedConversationIds || []),
+          BRIDGE_PINNED_CONVERSATION: (inst.config.pinnedConversationIds && inst.config.pinnedConversationIds[0]) || inst.config.pinnedConversationId || '',
           BRIDGE_ALLOWED_COMMANDS: JSON.stringify(inst.config.allowedCommands || []),
           BRIDGE_EXTRA_SKILL_DIRS: JSON.stringify(this.settings.extraSkillDirs || []),
           BRIDGE_DISABLED_SKILLS: JSON.stringify(this.settings.disabledSkills || []),
@@ -1202,7 +1234,39 @@ class InstanceManager extends EventEmitter {
         : { active: false, tool: msg.tool || '', detail: msg.detail || '', ts: msg.ts || Date.now() };
       this._emitState(id);
     } else if (msg.type === 'context-usage' && msg.usage) {
-      inst.contextUsage = { ...inst.contextUsage, ...msg.usage };
+      const convId = String(msg.conversationId || msg.usage.conversationId || '').trim();
+      const budget = msg.usage.budget !== undefined ? msg.usage.budget : this.settings.contextBudgetTokens;
+      const warnRatio = msg.usage.warnRatio !== undefined ? msg.usage.warnRatio : (this.settings.contextWarnPct / 100);
+      const urgentRatio = msg.usage.urgentRatio !== undefined ? msg.usage.urgentRatio : (this.settings.contextUrgentPct / 100);
+      const tokens = Math.max(0, Number(msg.usage.tokens) || 0);
+      const calls = Math.max(0, Number(msg.usage.calls) || 0);
+      const ratio = budget > 0 ? tokens / budget : 0;
+
+      inst.contextUsage = {
+        ...inst.contextUsage,
+        ...msg.usage,
+        conversationId: convId,
+        tokens,
+        calls,
+        budget,
+        warnRatio,
+        urgentRatio,
+        ratio
+      };
+
+      if (convId && inst.conversations.has(convId)) {
+        const conv = inst.conversations.get(convId);
+        conv.contextUsage = {
+          tokens,
+          calls,
+          budget,
+          warnRatio,
+          urgentRatio,
+          ratio,
+          lastCallAt: tokens > 0 ? Date.now() : 0
+        };
+        this._saveConversationsForInstance(inst);
+      }
       this._emitState(id);
     } else if (msg.type === 'activity') {
       this._handleActivityEvent(inst, msg);
@@ -1488,7 +1552,19 @@ class InstanceManager extends EventEmitter {
   }
 
   _buildArchiveRecord(inst, conv, allCheckpoints) {
-    const linked = allCheckpoints.filter((cp) => cp.conversationId === conv.id);
+    const matchKeys = new Set(
+      [
+        conv.id,
+        conv.latestCheckpointId,
+        conv.latestShortId,
+        ...(Array.isArray(conv.legacyIds) ? conv.legacyIds : [])
+      ].filter(Boolean).map((k) => String(k).trim().toLowerCase())
+    );
+    const linked = allCheckpoints.filter((cp) =>
+      matchKeys.has(String(cp.conversationId || '').toLowerCase()) ||
+      matchKeys.has(String(cp.id || '').toLowerCase()) ||
+      matchKeys.has(String(cp.shortId || '').toLowerCase())
+    );
     const bundledCheckpoints = [];
     for (const cp of linked) {
       const comp = this._getCompactorFor(cp.folder || conv.folder || inst.config.projectDir);
@@ -1742,7 +1818,8 @@ class InstanceManager extends EventEmitter {
       inst.serverProcess?.send({
         type: 'update-folders',
         folders: inst.config.folders,
-        activeFolder: inst.config.projectDir
+        activeFolder: inst.config.projectDir,
+        forceActive: true
       });
     } catch (e) {}
     this._emitState(id);
@@ -1825,6 +1902,30 @@ class InstanceManager extends EventEmitter {
     return true;
   }
 
+  _removeConversationContextFiles(inst, conv) {
+    if (!inst || !conv) return 0;
+    const keys = [
+      conv.id,
+      conv.latestCheckpointId,
+      conv.latestShortId,
+      ...(Array.isArray(conv.legacyIds) ? conv.legacyIds : [])
+    ].filter(Boolean);
+    if (!keys.length) return 0;
+    const folders = Array.from(new Set(
+      [
+        conv.folder,
+        inst.config.projectDir,
+        ...(Array.isArray(inst.config.folders) ? inst.config.folders : [])
+      ].filter(Boolean).map((f) => path.resolve(String(f)))
+    ));
+    let removed = 0;
+    for (const folder of folders) {
+      const comp = this._getCompactorFor(folder);
+      removed += comp.deleteConversationEntries(keys, folder);
+    }
+    return removed;
+  }
+
   archiveConversation(id, conversationId) {
     const inst = this.instances.get(id);
     if (!inst) return null;
@@ -1834,7 +1935,20 @@ class InstanceManager extends EventEmitter {
     const rec = this._buildArchiveRecord(inst, conv, allCheckpoints);
     this.archivedConversations.unshift(rec);
     this._saveArchivedConversations();
+    // Remove living context .md files from active store (content is safely preserved inside archive record)
+    this._removeConversationContextFiles(inst, conv);
     inst.conversations.delete(conversationId);
+    try {
+      inst.serverProcess?.send({ type: 'delete-conversation', conversationId });
+    } catch (e) {}
+    if (Array.isArray(inst.config.pinnedConversationIds) && inst.config.pinnedConversationIds.includes(conversationId)) {
+      inst.config.pinnedConversationIds = inst.config.pinnedConversationIds.filter((pid) => pid !== conversationId);
+      inst.config.pinnedConversationId = inst.config.pinnedConversationIds[0] || '';
+      this._savePersistedInstances();
+      try {
+        inst.serverProcess?.send({ type: 'set-pinned-conversations', conversationIds: inst.config.pinnedConversationIds });
+      } catch (e) {}
+    }
     this._saveConversationsForInstance(inst);
     this._pushLog(inst, 'system', 'info', `Archived conversation "${conv.title}" (${conv.id}).`);
     this._emitState(id);
@@ -1950,31 +2064,90 @@ class InstanceManager extends EventEmitter {
     return ok;
   }
 
-  resetContextMeter(id) {
+  resetContextMeter(id, conversationId = '') {
     const inst = this.instances.get(id);
     if (!inst) return false;
-    inst.contextUsage = {
-      ...inst.contextUsage,
-      tokens: 0,
-      ratio: 0,
-      calls: 0
-    };
-    try { inst.serverProcess?.send({ type: 'reset-context-meter' }); } catch (e) {}
+    const targetConvId = String(conversationId || '').trim();
+    if (targetConvId && inst.conversations.has(targetConvId)) {
+      const conv = inst.conversations.get(targetConvId);
+      conv.contextUsage = {
+        tokens: 0,
+        calls: 0,
+        budget: this.settings.contextBudgetTokens,
+        warnRatio: this.settings.contextWarnPct / 100,
+        urgentRatio: this.settings.contextUrgentPct / 100,
+        ratio: 0,
+        lastCallAt: 0
+      };
+      this._saveConversationsForInstance(inst);
+      if (!inst.contextUsage.conversationId || inst.contextUsage.conversationId === targetConvId) {
+        inst.contextUsage = { ...inst.contextUsage, tokens: 0, ratio: 0, calls: 0 };
+      }
+      try { inst.serverProcess?.send({ type: 'reset-context-meter', conversationId: targetConvId }); } catch (e) {}
+    } else {
+      inst.contextUsage = {
+        ...inst.contextUsage,
+        tokens: 0,
+        ratio: 0,
+        calls: 0
+      };
+      for (const conv of inst.conversations.values()) {
+        conv.contextUsage = {
+          tokens: 0,
+          calls: 0,
+          budget: this.settings.contextBudgetTokens,
+          warnRatio: this.settings.contextWarnPct / 100,
+          urgentRatio: this.settings.contextUrgentPct / 100,
+          ratio: 0,
+          lastCallAt: 0
+        };
+      }
+      this._saveConversationsForInstance(inst);
+      try { inst.serverProcess?.send({ type: 'reset-context-meter', conversationId: '*' }); } catch (e) {}
+    }
     this._emitState(id);
     return true;
   }
 
-  pinConversation(id, conversationId) {
+  pinConversation(id, conversationId, pinned) {
     const inst = this.instances.get(id);
     if (!inst) return null;
-    const nextPin = conversationId && inst.conversations.has(conversationId) ? String(conversationId) : '';
-    inst.config.pinnedConversationId = nextPin;
+    if (!Array.isArray(inst.config.pinnedConversationIds)) {
+      inst.config.pinnedConversationIds = inst.config.pinnedConversationId ? [inst.config.pinnedConversationId] : [];
+    }
+    const cleanId = String(conversationId || '').trim();
+    if (!cleanId) {
+      inst.config.pinnedConversationIds = [];
+    } else if (pinned === false) {
+      inst.config.pinnedConversationIds = inst.config.pinnedConversationIds.filter((pid) => pid !== cleanId);
+    } else if (inst.conversations.has(cleanId)) {
+      if (!inst.config.pinnedConversationIds.includes(cleanId)) {
+        inst.config.pinnedConversationIds.unshift(cleanId);
+      }
+    }
+    // Prune any stale pinned IDs no longer in conversations
+    inst.config.pinnedConversationIds = inst.config.pinnedConversationIds.filter((pid) => inst.conversations.has(pid));
+    inst.config.pinnedConversationId = inst.config.pinnedConversationIds[0] || '';
     this._savePersistedInstances();
     try {
-      inst.serverProcess?.send({ type: 'set-pinned-conversation', conversationId: nextPin });
+      inst.serverProcess?.send({ type: 'set-pinned-conversations', conversationIds: inst.config.pinnedConversationIds });
     } catch (e) {}
     this._emitState(id);
-    return nextPin;
+    return inst.config.pinnedConversationIds;
+  }
+
+  regenerateAuthToken(id) {
+    const inst = this.instances.get(id);
+    if (!inst) throw new Error('Instance not found');
+    const nextToken = generateAuthToken();
+    inst.config.authToken = nextToken;
+    this._savePersistedInstances();
+    try {
+      inst.serverProcess?.send({ type: 'update-auth-token', authToken: nextToken });
+    } catch (e) {}
+    this._pushLog(inst, 'system', 'warn', 'Regenerated MCP auth token (previous token invalidated immediately).');
+    this._emitState(id);
+    return this._serializeInstance(inst);
   }
 
   removeAllowedCommand(id, prefix) {
@@ -2284,9 +2457,21 @@ class InstanceManager extends EventEmitter {
   deleteConversation(id, conversationId) {
     const inst = this.instances.get(id);
     if (!inst) return false;
+    const conv = inst.conversations.get(conversationId);
     const deleted = inst.conversations.delete(conversationId);
     if (deleted) {
-      if (inst.config.pinnedConversationId === conversationId) {
+      if (conv) this._removeConversationContextFiles(inst, conv);
+      try {
+        inst.serverProcess?.send({ type: 'delete-conversation', conversationId });
+      } catch (e) {}
+      if (Array.isArray(inst.config.pinnedConversationIds) && inst.config.pinnedConversationIds.includes(conversationId)) {
+        inst.config.pinnedConversationIds = inst.config.pinnedConversationIds.filter((pid) => pid !== conversationId);
+        inst.config.pinnedConversationId = inst.config.pinnedConversationIds[0] || '';
+        this._savePersistedInstances();
+        try {
+          inst.serverProcess?.send({ type: 'set-pinned-conversations', conversationIds: inst.config.pinnedConversationIds });
+        } catch (e) {}
+      } else if (inst.config.pinnedConversationId === conversationId) {
         inst.config.pinnedConversationId = '';
         this._savePersistedInstances();
       }

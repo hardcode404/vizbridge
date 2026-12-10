@@ -259,8 +259,12 @@ function registerIpcHandlers() {
     return instanceManager.deleteConversation(id, conversationId);
   });
 
-  ipcMain.handle('bridge:pin-conversation', (_event, { id, conversationId }) => {
-    return instanceManager.pinConversation(id, conversationId);
+  ipcMain.handle('bridge:pin-conversation', (_event, { id, conversationId, pinned }) => {
+    return instanceManager.pinConversation(id, conversationId, pinned);
+  });
+
+  ipcMain.handle('bridge:regenerate-auth-token', (_event, id) => {
+    return instanceManager.regenerateAuthToken(id);
   });
 
   ipcMain.handle('bridge:get-step-diff', (_event, { conversationId, stepId, instId }) => {
@@ -351,8 +355,11 @@ function registerIpcHandlers() {
     return instanceManager.deleteCheckpoint(id, folderPath, checkpointId);
   });
 
-  ipcMain.handle('bridge:reset-context-meter', (_event, id) => {
-    return instanceManager.resetContextMeter(id);
+  ipcMain.handle('bridge:reset-context-meter', (_event, payload) => {
+    if (payload && typeof payload === 'object') {
+      return instanceManager.resetContextMeter(payload.id, payload.conversationId || '');
+    }
+    return instanceManager.resetContextMeter(payload);
   });
 
   ipcMain.handle('bridge:pick-brand-icon', async () => {

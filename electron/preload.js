@@ -37,7 +37,8 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   rollbackConversation: (id, conversationId, toStepIndex = 0) =>
     ipcRenderer.invoke('bridge:rollback-conversation', { id, conversationId, toStepIndex }),
   deleteConversation: (id, conversationId) => ipcRenderer.invoke('bridge:delete-conversation', { id, conversationId }),
-  pinConversation: (id, conversationId) => ipcRenderer.invoke('bridge:pin-conversation', { id, conversationId }),
+  pinConversation: (id, conversationId, pinned) => ipcRenderer.invoke('bridge:pin-conversation', { id, conversationId, pinned }),
+  regenerateAuthToken: (id) => ipcRenderer.invoke('bridge:regenerate-auth-token', id),
   getStepDiff: (conversationId, stepId, instId = '') =>
     ipcRenderer.invoke('bridge:get-step-diff', { conversationId, stepId, instId }),
   revertSingleStep: (id, conversationId, stepId) => ipcRenderer.invoke('bridge:revert-single-step', { id, conversationId, stepId }),
@@ -68,7 +69,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   deleteArchivedConversation: (archiveId) => ipcRenderer.invoke('bridge:delete-archived-conversation', archiveId),
   getCheckpointDetail: (folderPath, checkpointId) => ipcRenderer.invoke('bridge:get-checkpoint-detail', { folderPath, checkpointId }),
   deleteCheckpoint: (id, folderPath, checkpointId) => ipcRenderer.invoke('bridge:delete-checkpoint', { id, folderPath, checkpointId }),
-  resetContextMeter: (id) => ipcRenderer.invoke('bridge:reset-context-meter', id),
+  resetContextMeter: (id, conversationId = '') => ipcRenderer.invoke('bridge:reset-context-meter', { id, conversationId }),
   pickBrandIcon: () => ipcRenderer.invoke('bridge:pick-brand-icon'),
   stopCommand: (id, cmdId) => ipcRenderer.invoke('bridge:stop-command', { id, cmdId }),
   getSettings: () => ipcRenderer.invoke('bridge:get-settings'),

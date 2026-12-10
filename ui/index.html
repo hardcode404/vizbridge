@@ -181,10 +181,6 @@
                     <span id="statusClusterText">Server Offline</span>
                   </div>
                   <span id="headerGitBadge" class="git-badge hidden"></span>
-                  <span id="liveActivityPill" class="activity-pill hidden">
-                    <span class="activity-dot"></span>
-                    <span id="liveActivityText">Working…</span>
-                  </span>
                 </div>
                 <div class="path-line">
                   <code id="viewPath" class="path-code"></code>
@@ -197,26 +193,15 @@
                   <button id="btnOpenVscode" class="icon-btn-xs" title="Open Active Folder in VS Code">
                     <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
                   </button>
+                  <span id="liveActivityPill" class="activity-pill hidden">
+                    <span class="activity-dot"></span>
+                    <span id="liveActivityText">Working…</span>
+                  </span>
                 </div>
               </div>
             </div>
 
             <div class="header-actions">
-              <div class="context-pill" title="Estimated chat context traffic for this instance">
-                <div class="context-pill-col">
-                  <div class="context-pill-top">
-                    <span class="muted">Context</span>
-                    <span id="contextMeterText" class="mono-val">0 / 512k</span>
-                  </div>
-                  <div class="context-track">
-                    <div id="contextMeterFill" class="context-fill" style="width: 0%;"></div>
-                  </div>
-                </div>
-                <button id="btnResetContextMeter" class="icon-btn-xs" title="Reset context counter">
-                  <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
-                </button>
-              </div>
-
               <button id="btnToggleRun" class="btn btn-secondary">
                 <svg id="runBtnIcon" class="svg-ic-xs" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
                 <span id="runBtnLabel">Stop</span>
@@ -239,7 +224,7 @@
                 <div id="headerOverflowMenu" class="dropdown-menu hidden">
                   <button id="btnMenuAttachFolder" class="dropdown-item">Attach Workspace Folder…</button>
                   <button id="btnMenuContextSettings" class="dropdown-item">Context Settings</button>
-                  <button id="btnMenuResetContext" class="dropdown-item">Reset Context Counter</button>
+                  <button id="btnMenuResetContext" class="dropdown-item">Reset All Context Counters</button>
                   <div class="dropdown-sep"></div>
                   <button id="btnDeleteHeader" class="dropdown-item danger">Delete Instance…</button>
                 </div>
@@ -322,6 +307,9 @@
                         </div>
                         <button id="btnCopyAuthToken" class="icon-btn-xs" title="Copy Auth Token">
                           <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                        </button>
+                        <button id="btnRegenAuthToken" class="icon-btn-xs" title="Regenerate Auth Token (invalidates old MCP URL)">
+                          <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                         </button>
                       </div>
                     </div>

@@ -6,8 +6,6 @@
 
 **Desktop MCP Workspace Manager & Local Coding Harness**
 
-<sub>Forked from <a href="https://github.com/Manimaran-tech/bridge">Manimaran-tech/bridge</a></sub>
-
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-green.svg?style=flat-square&logo=node.js)](https://nodejs.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/hardcode404/vizbridge)
@@ -43,7 +41,7 @@
 
 ## What VizBridge Does
 
-VizBridge wraps [Bridge](https://github.com/Manimaran-tech/bridge) in a desktop workspace app designed to feel closer to a local coding IDE when you work from web AI chats:
+VizBridge is a desktop MCP workspace app designed to feel closer to a local coding IDE when you work from web AI chats:
 
 - **One Instance, Multiple Folders, Multiple Conversations:** Run separate MCP servers side-by-side (each with its own local port, auth token, and tunnel), attach multiple folders to one instance, and switch folders directly from the synced sidebar tree or workspace strip. Every folder includes quick **Open Folder**, **Terminal**, **VS Code**, and **Git branch/dirty** indicators.
 - **Per-Conversation File Changes, Inline Diffs & Persistent Rollback:** File edits are grouped inside each conversation rather than a flat log. Inspect red/green unified diffs, revert an individual step, or roll back an entire conversation—with disk-backed snapshots (`~/.vizbridge/gui-snapshots/`) that still work after restarting the app.
@@ -128,7 +126,7 @@ All metadata, snapshots, and checkpoints live outside your project folders under
 
 ---
 
-## CLI & Docker Usage (Upstream Bridge)
+## CLI & Docker Usage
 
 You can also run the terminal CLI directly without the desktop app:
 

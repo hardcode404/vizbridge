@@ -284,25 +284,31 @@ function countItemsForFolder(inst, folderPath) {
   return convs.length;
 }
 
-// Unified Folder Selection: syncs Sidebar tree, Attached Workspaces chips, active MCP root, and Workspace Intel!
+function getPinnedIdsSet(inst) {
+  const set = new Set();
+  if (!inst) return set;
+  if (Array.isArray(inst.pinnedConversationIds)) {
+    for (const id of inst.pinnedConversationIds) {
+      if (id) set.add(String(id));
+    }
+  }
+  if (inst.pinnedConversationId) set.add(String(inst.pinnedConversationId));
+  return set;
+}
+
+function getViewedFolderPath(inst) {
+  if (!inst) return '';
+  if (state.folderFilter && state.folderFilter !== 'all') return state.folderFilter;
+  return inst.projectDir;
+}
+
+// UI Folder Filter Selection: filters Conversations, Rules & Skills in the app WITHOUT changing active MCP folders
 async function selectWorkspaceFolder(inst, folder) {
   if (!inst) return;
-  if (folder === 'all') {
-    state.folderFilter = 'all';
-    clearConvSelections();
-    renderAll();
-    refreshIntelForCurrentFilter(inst);
-    return;
-  }
-  state.folderFilter = folder;
+  state.folderFilter = folder === 'all' ? 'all' : folder;
   clearConvSelections();
-  if (inst.projectDir.toLowerCase() !== folder.toLowerCase()) {
-    await window.bridgeApi.setActiveFolder(inst.id, folder);
-    showToast(`Switched active workspace to "${folderLabel(folder)}"`);
-  } else {
-    renderAll();
-  }
-  refreshWorkspaceIntel(folder);
+  renderAll();
+  refreshIntelForCurrentFilter(inst);
 }
 
 function getIntelTargetForCurrentFilter(inst) {
@@ -379,16 +385,15 @@ function renderSidebar() {
           </button>
         </div>
         ${folders.map((f) => {
-          const isActiveRoot = f.toLowerCase() === inst.projectDir.toLowerCase();
           const isSelectedFilter = state.folderFilter.toLowerCase() === f.toLowerCase();
           const fCount = countItemsForFolder(inst, f);
           const git = inst.folderGit && inst.folderGit[f];
           const gitTip = git && git.isRepo ? ` [${git.branch}${git.dirtyCount ? ` *${git.dirtyCount}` : ''}]` : '';
           return `
             <div class="tree-folder-row ${isSelectedFilter ? 'active' : ''}">
-              <button class="tree-folder-btn" data-folder="${escapeHtml(f)}" title="${escapeHtml(f + gitTip)}">
+              <button class="tree-folder-btn" data-folder="${escapeHtml(f)}" title="${escapeHtml(f + gitTip)} (active in MCP — click to filter view)">
                 <span class="tree-folder-left">
-                  ${isActiveRoot ? '<span class="active-root-dot" title="Active MCP folder"></span>' : ''}
+                  <span class="active-root-dot" title="Active simultaneously in MCP"></span>
                   <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                   <span>${escapeHtml(folderLabel(f))}</span>
                 </span>
@@ -437,11 +442,11 @@ function renderSidebar() {
       state.viewMode = 'instance';
       if (state.selectedId !== inst.id) {
         state.selectedId = inst.id;
-        state.folderFilter = inst.projectDir;
+        state.folderFilter = 'all';
         state.showToken = false;
         state.endpointRevealed = false;
         clearConvSelections();
-        refreshWorkspaceIntel(inst.projectDir);
+        refreshIntelForCurrentFilter(inst);
       }
       closeAllDropdowns();
       renderAll();
@@ -490,11 +495,54 @@ function renderSidebar() {
 // ==========================================
 // HEADER & COLLAPSIBLE CONNECTION BAR
 // ==========================================
-function renderHeaderAndConnection(inst) {
-  el('viewName').textContent = inst.name;
-  el('viewPath').textContent = inst.projectDir;
+function getTargetContextConversation(inst) {
+  if (!inst) return null;
+  const convs = Array.isArray(inst.conversations) ? inst.conversations : [];
+  if (state.rightPreview && state.rightPreview.kind === 'conv' && state.rightPreview.instId === inst.id) {
+    const previewed = convs.find((c) => c.id === state.rightPreview.id);
+    if (previewed) return previewed;
+  }
+  const activeId = inst.contextUsage && inst.contextUsage.conversationId;
+  if (activeId) {
+    const byUsage = convs.find((c) => c.id === activeId);
+    if (byUsage) return byUsage;
+  }
+  return convs[0] || null;
+}
 
-  const git = (inst.folderGit && inst.folderGit[inst.projectDir]) || (state.intelCache.folder.toLowerCase() === inst.projectDir.toLowerCase() ? state.intelCache.git : null);
+function getConvContextStats(inst, conv) {
+  const instUsage = (inst && inst.contextUsage) || {};
+  const budget = instUsage.budget !== undefined ? instUsage.budget : (state.settings.contextBudgetTokens ?? 512000);
+  const warnRatio = instUsage.warnRatio ?? ((state.settings.contextWarnPct || 70) / 100);
+  const urgentRatio = instUsage.urgentRatio ?? ((state.settings.contextUrgentPct || 90) / 100);
+  const cu = (conv && conv.contextUsage) || null;
+  const tokens = cu ? (Number(cu.tokens) || 0) : (!conv ? (Number(instUsage.tokens) || 0) : 0);
+  const calls = cu ? (Number(cu.calls) || 0) : (!conv ? (Number(instUsage.calls) || 0) : 0);
+  const ratio = budget > 0 ? Math.min(1, tokens / budget) : 0;
+  const level = budget > 0 && ratio >= urgentRatio ? 'urgent' : (budget > 0 && ratio >= warnRatio ? 'warn' : '');
+  return { tokens, calls, budget, warnRatio, urgentRatio, ratio, level };
+}
+
+function renderConvContextChipHtml(inst, conv, includeReset = true) {
+  const s = getConvContextStats(inst, conv);
+  if (!s.budget && !s.tokens) return '';
+  const pctWidth = s.budget > 0 ? Math.max(s.tokens > 0 ? 6 : 0, Math.round(s.ratio * 100)) : 0;
+  const text = s.budget ? `${formatTokensShort(s.tokens)} / ${formatTokensShort(s.budget)}` : `${formatTokensShort(s.tokens)} / Off`;
+  const resetBtn = includeReset && conv
+    ? `<button class="conv-ctx-reset btn-conv-ctx-reset" data-conv-id="${escapeHtml(conv.id)}" title="Reset context counter for this conversation"><svg class="svg-ic-xs" style="width:11px;height:11px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg></button>`
+    : '';
+  return `<span class="conv-ctx-chip ${s.level}" title="Estimated MCP tool traffic for this conversation (${s.calls} tool call${s.calls === 1 ? '' : 's'})">${s.budget ? `<span class="conv-ctx-bar"><span class="conv-ctx-bar-fill" style="width:${pctWidth}%"></span></span>` : ''}<span>${escapeHtml(text)}</span>${resetBtn}</span>`;
+}
+
+function renderHeaderAndConnection(inst) {
+  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+  const viewedFolder = getViewedFolderPath(inst);
+  el('viewName').textContent = inst.name;
+  el('viewPath').textContent = state.folderFilter === 'all' && folders.length > 1
+    ? `${folders.length} active folders · ${folders.map((f) => folderLabel(f)).join(', ')}`
+    : viewedFolder;
+
+  const git = (inst.folderGit && inst.folderGit[viewedFolder]) || (state.intelCache.folder.toLowerCase() === viewedFolder.toLowerCase() ? state.intelCache.git : null);
   renderHeaderGitBadge(git);
 
   // Live Agent Activity indicator
@@ -531,26 +579,6 @@ function renderHeaderAndConnection(inst) {
   el('btnCopyHeader').disabled = !inst.mcpUrl;
   el('btnCopySummaryUrl').disabled = !inst.mcpUrl;
   el('btnCopyUrlBox').disabled = !inst.mcpUrl;
-
-  // Context meter
-  const usage = inst.contextUsage || {};
-  const tokens = usage.tokens || 0;
-  const budget = usage.budget !== undefined ? usage.budget : (state.settings.contextBudgetTokens ?? 512000);
-  const warnRatio = usage.warnRatio ?? ((state.settings.contextWarnPct || 70) / 100);
-  const urgentRatio = usage.urgentRatio ?? ((state.settings.contextUrgentPct || 90) / 100);
-  const fill = el('contextMeterFill');
-  if (!budget) {
-    el('contextMeterText').textContent = `${formatTokensShort(tokens)} / Off`;
-    fill.style.width = '0%';
-    fill.className = 'context-fill';
-  } else {
-    const ratio = Math.min(1, tokens / budget);
-    el('contextMeterText').textContent = `${formatTokensShort(tokens)} / ${formatTokensShort(budget)}`;
-    fill.style.width = `${Math.max(tokens > 0 ? 4 : 0, Math.round(ratio * 100))}%`;
-    fill.className = 'context-fill';
-    if (ratio >= urgentRatio) fill.classList.add('urgent');
-    else if (ratio >= warnRatio) fill.classList.add('warn');
-  }
 
   // Collapsed summary bar
   el('summaryEndpointUrl').textContent = inst.mcpUrl ? maskMcpUrl(inst.mcpUrl) : (isTailscale ? 'Waiting for Tailscale Funnel URL…' : 'Waiting for Cloudflare tunnel URL…');
@@ -591,13 +619,13 @@ function renderWorkspaceChips(inst) {
   const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
 
   for (const folder of folders) {
-    const isActive = folder.toLowerCase() === inst.projectDir.toLowerCase();
+    const isFiltered = state.folderFilter !== 'all' && folder.toLowerCase() === state.folderFilter.toLowerCase();
     const chip = document.createElement('div');
-    chip.className = `ws-chip${isActive ? ' active' : ''}`;
-    chip.title = folder;
+    chip.className = `ws-chip${isFiltered ? ' active' : ''}`;
+    chip.title = `${folder} (active in MCP — click to filter view)`;
     const label = folderLabel(folder);
     chip.innerHTML = `
-      ${isActive ? '<span class="ws-chip-dot"></span>' : ''}
+      <span class="ws-chip-dot" title="Active in MCP"></span>
       <span>${escapeHtml(label)}</span>
       <button class="ws-chip-icon btn-chip-open" title="Open ${escapeHtml(label)} in Explorer">
         <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
@@ -825,7 +853,7 @@ function getFilteredConversationsAndCheckpoints(inst) {
   const q = state.convSearch.trim().toLowerCase();
   const allConvs = Array.isArray(inst.conversations) ? inst.conversations : [];
 
-  const pinnedId = inst.pinnedConversationId || '';
+  const pinnedSet = getPinnedIdsSet(inst);
   const convs = allConvs
     .filter((c) => {
       if (state.folderFilter !== 'all' && (c.folder || '').toLowerCase() !== state.folderFilter.toLowerCase()) return false;
@@ -834,8 +862,8 @@ function getFilteredConversationsAndCheckpoints(inst) {
       return legacyMatch || [c.title, c.id, c.latestShortId, c.latestCheckpointId, c.summaryPreview, c.folder].some((v) => String(v || '').toLowerCase().includes(q));
     })
     .sort((a, b) => {
-      const aPin = pinnedId && a.id === pinnedId ? 1 : 0;
-      const bPin = pinnedId && b.id === pinnedId ? 1 : 0;
+      const aPin = pinnedSet.has(a.id) ? 1 : 0;
+      const bPin = pinnedSet.has(b.id) ? 1 : 0;
       if (aPin !== bPin) return bPin - aPin;
       return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
     });
@@ -854,6 +882,7 @@ function renderConversationsTab(inst) {
   const convContainer = el('conversationsList');
   convContainer.innerHTML = '';
 
+  const pinnedSet = getPinnedIdsSet(inst);
   for (const conv of convs) {
     const steps = Array.isArray(conv.steps) ? conv.steps : [];
     const activeSteps = steps.filter((s) => !s.reverted);
@@ -861,7 +890,7 @@ function renderConversationsTab(inst) {
     const resumeRef = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id)
       ? conv.id
       : (conv.latestShortId || conv.id);
-    const isPinned = inst.pinnedConversationId === conv.id;
+    const isPinned = pinnedSet.has(conv.id);
     const isPreviewed = state.rightPreview && state.rightPreview.kind === 'conv' && state.rightPreview.id === conv.id;
     const isChecked = state.selectedConvs.has(conv.id);
 
@@ -898,6 +927,8 @@ function renderConversationsTab(inst) {
               </div>
               <div class="card-meta">
                 ${resumeRef !== conv.id ? `<code>${escapeHtml(conv.id)}</code><span>&middot;</span>` : ''}
+                ${renderConvContextChipHtml(inst, conv)}
+                <span>&middot;</span>
                 <span>${activeSteps.length}/${steps.length} file edit${steps.length === 1 ? '' : 's'}</span>
                 ${plan.length ? `<span>&middot; ${donePlanCount}/${plan.length} plan steps</span>` : ''}
                 <span>&middot;</span>
@@ -950,11 +981,19 @@ function renderConversationsTab(inst) {
       await window.bridgeApi.copyText(resumeRef);
       showToast(`Copied ID ${resumeRef}`);
     };
+    const ctxResetBtn = card.querySelector('.btn-conv-ctx-reset');
+    if (ctxResetBtn) {
+      ctxResetBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await window.bridgeApi.resetContextMeter(inst.id, conv.id);
+        showToast(`Reset context counter for "${conv.title || conv.id}"`, 'info');
+      };
+    }
     card.querySelector('.btn-pin-conv').onclick = async (e) => {
       e.stopPropagation();
-      const nextPin = isPinned ? '' : conv.id;
-      await window.bridgeApi.pinConversation(inst.id, nextPin);
-      showToast(nextPin ? `Pinned "${conv.title}" as active conversation` : 'Unpinned conversation', 'info');
+      const nextPinned = !isPinned;
+      await window.bridgeApi.pinConversation(inst.id, conv.id, nextPinned);
+      showToast(nextPinned ? `Pinned "${conv.title}"` : `Unpinned "${conv.title}"`, 'info');
     };
     const copyBtn = card.querySelector('.btn-copy-resume');
     copyBtn.onclick = async (e) => {
@@ -1075,6 +1114,7 @@ async function openConversationPreview(inst, conv, subTab = 'md') {
     await ensureLatestStepExpanded(inst.id, conv);
   }
   syncSidebarLayout();
+  renderHeaderAndConnection(inst);
   renderRightSidebar();
   renderConversationsTab(inst);
 }
@@ -1199,8 +1239,17 @@ function renderRightSidebar() {
     badges.innerHTML = `
       <span class="resume-id-chip">${escapeHtml(rid)}</span>
       <span class="folder-tag">${escapeHtml(folderLabel(liveConv.folder || p.folder))}</span>
-      ${inst && inst.pinnedConversationId === liveConv.id ? '<span class="pin-badge">Pinned</span>' : ''}
+      ${inst ? renderConvContextChipHtml(inst, liveConv, true) : ''}
+      ${inst && getPinnedIdsSet(inst).has(liveConv.id) ? '<span class="pin-badge">Pinned</span>' : ''}
     `;
+    const rCtxReset = badges.querySelector('.btn-conv-ctx-reset');
+    if (rCtxReset && inst) {
+      rCtxReset.onclick = async (e) => {
+        e.stopPropagation();
+        await window.bridgeApi.resetContextMeter(inst.id, liveConv.id);
+        showToast(`Reset context counter for "${liveConv.title || liveConv.id}"`, 'info');
+      };
+    }
     titleEl.textContent = liveConv.title || liveConv.id;
     metaEl.textContent = `${rid !== liveConv.id ? `${liveConv.id} · ` : ''}${formatTime(liveConv.updatedAt || liveConv.createdAt)}`;
 
@@ -2092,7 +2141,9 @@ el('btnMenuContextSettings').onclick = () => { closeAllDropdowns(); openSettings
 el('btnMenuResetContext').onclick = async () => {
   closeAllDropdowns();
   const i = getSelectedInstance();
-  if (i) { await window.bridgeApi.resetContextMeter(i.id); showToast('Context counter reset to 0', 'info'); }
+  if (!i) return;
+  await window.bridgeApi.resetContextMeter(i.id, '');
+  showToast('Reset all conversation context counters to 0', 'info');
 };
 el('btnDeleteHeader').onclick = () => { closeAllDropdowns(); const i = getSelectedInstance(); if (i) openDeleteModal(i); };
 
@@ -2100,10 +2151,22 @@ el('btnToggleConnConfig').onclick = () => { state.connExpanded = !state.connExpa
 el('summaryApprovalBadge').onclick = () => { state.connExpanded = true; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
 el('btnToggleEndpointMask').onclick = () => { state.endpointRevealed = !state.endpointRevealed; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
 el('btnCopyAuthToken').onclick = async () => { const i = getSelectedInstance(); if (i && i.authToken) { await window.bridgeApi.copyText(i.authToken); showToast('Auth token copied'); } };
+if (el('btnRegenAuthToken')) {
+  el('btnRegenAuthToken').onclick = () => {
+    const i = getSelectedInstance();
+    if (!i) return;
+    openHistoryConfirmModal({
+      mode: 'regen-token',
+      instId: i.id,
+      title: 'Regenerate Auth Token?',
+      msg: `Generate a new auth token for "${i.name}"? The previous token will stop working immediately and any connected AI chat clients will need the updated MCP Endpoint URL.`
+    });
+  };
+}
 
-el('btnOpenFolder').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openFolder(i.projectDir); };
-el('btnOpenTerminal').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openTerminal(i.projectDir); };
-el('btnOpenVscode').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openVscode(i.projectDir); };
+el('btnOpenFolder').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openFolder(getViewedFolderPath(i)); };
+el('btnOpenTerminal').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openTerminal(getViewedFolderPath(i)); };
+el('btnOpenVscode').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openVscode(getViewedFolderPath(i)); };
 
 el('btnOpenArchive').onclick = async () => { state.archived = await window.bridgeApi.listArchivedConversations(); state.viewMode = 'archive'; renderAll(); };
 el('btnBackToInstances').onclick = () => { state.viewMode = 'instance'; renderAll(); };
@@ -2319,12 +2382,19 @@ el('btnSaveConvModal').onclick = async () => {
   } else {
     const folder = el('convFolderSelect').value;
     const created = await window.bridgeApi.createConversation(m.instId, title, folder);
-    if (created && created.id) await window.bridgeApi.pinConversation(m.instId, created.id);
+    if (created && created.id) await window.bridgeApi.pinConversation(m.instId, created.id, true);
     showToast(`Created & pinned "${title}"`);
   }
 };
 
-el('btnResetContextMeter').onclick = async () => { const i = getSelectedInstance(); if (i) { await window.bridgeApi.resetContextMeter(i.id); showToast('Context counter reset to 0', 'info'); } };
+if (el('btnResetContextMeter')) {
+  el('btnResetContextMeter').onclick = async () => {
+    const i = getSelectedInstance();
+    if (!i) return;
+    await window.bridgeApi.resetContextMeter(i.id, '');
+    showToast('Context counter reset to 0', 'info');
+  };
+}
 el('btnOpenContextSettingsQuick').onclick = () => openSettingsModal('context');
 el('btnOpenSettings').onclick = () => openSettingsModal('branding');
 el('btnCancelSettings').onclick = () => {
@@ -2532,6 +2602,14 @@ el('btnDoHistoryConfirm').onclick = async () => {
     state.archived = await window.bridgeApi.listArchivedConversations();
     renderAll();
     showToast(`Deleted ${res.deleted || 0} archived item(s)`, 'info');
+  } else if (act.mode === 'regen-token') {
+    const updated = await window.bridgeApi.regenerateAuthToken(act.instId);
+    if (updated && updated.mcpUrl) {
+      await window.bridgeApi.copyText(updated.mcpUrl);
+      showToast('Auth token regenerated & new MCP URL copied');
+    } else {
+      showToast('Auth token regenerated');
+    }
   }
 };
 
@@ -2691,12 +2769,14 @@ document.addEventListener('keydown', (e) => {
 // IPC Subscriptions & Boot
 window.bridgeApi.onInstanceUpdated((updated) => {
   const idx = state.instances.findIndex((i) => i.id === updated.id);
-  const prevDir = idx >= 0 ? state.instances[idx].projectDir : '';
   if (idx === -1) state.instances.push(updated);
   else state.instances[idx] = updated;
-  if (updated.id === state.selectedId && prevDir && prevDir.toLowerCase() !== updated.projectDir.toLowerCase()) {
-    state.folderFilter = updated.projectDir;
-    refreshWorkspaceIntel(updated.projectDir);
+  if (updated.id === state.selectedId && state.folderFilter !== 'all') {
+    const stillExists = (updated.folders || [updated.projectDir]).some((f) => f.toLowerCase() === state.folderFilter.toLowerCase());
+    if (!stillExists) {
+      state.folderFilter = 'all';
+      refreshIntelForCurrentFilter(updated);
+    }
   }
   renderAll();
 });
@@ -2754,16 +2834,13 @@ if (window.matchMedia) {
   if (state.instances.length > 0) {
     const first = state.instances[0];
     state.selectedId = first.id;
-    state.folderFilter = first.projectDir;
-    await refreshWorkspaceIntel(first.projectDir);
+    state.folderFilter = 'all';
+    await refreshIntelForCurrentFilter(first);
     // Start with the right preview panel collapsed on narrow windows so the main workspace always has priority
     const isNarrow = window.innerWidth < 1120;
-    const pinnedConv = first.pinnedConversationId
-      ? (first.conversations || []).find((c) => c.id === first.pinnedConversationId)
-      : null;
-    const latestConv = pinnedConv
-      || (first.conversations || []).find((c) => (c.folder || '').toLowerCase() === first.projectDir.toLowerCase())
-      || (first.conversations || [])[0];
+    const pinnedSet = getPinnedIdsSet(first);
+    const pinnedConv = (first.conversations || []).find((c) => pinnedSet.has(c.id)) || null;
+    const latestConv = pinnedConv || (first.conversations || [])[0];
     if (latestConv) {
       await openConversationPreview(first, latestConv, 'md');
     }

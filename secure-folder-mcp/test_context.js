@@ -72,7 +72,7 @@ test('compact saves a checkpoint with short Resume ID, title, collected facts an
     next_steps: ['Write tests'],
     key_files: ['src/date.js - helper']
   });
-  assert.match(out, /Living conversation context updated \(CONV-A4C2 — "Date Helper Milestone", \d+ tokens summarized\)/);
+  assert.match(out, /Living conversation memory updated \(CONV-A4C2 — "Date Helper Milestone", \d+ tokens summarized\)/);
   assert.match(out, /src\/date\.js \(written\)/);
   assert.match(out, /src\/b\.js \(written\)/);
   assert.doesNotMatch(out, /failed\.js/);
@@ -154,6 +154,41 @@ test('idle gap resets the meter (new chat heuristic)', async (t) => {
   assert.ok(c.usage().tokens < before);
 });
 
+test('per-conversation context meters stay isolated across conversations', async (t) => {
+  const { root, store, cleanup } = await tempDirs();
+  t.after(cleanup);
+  let activeConvId = 'CONV-AAAA';
+  const c = createContextCompactor({
+    getRoot: () => root,
+    storeDir: store,
+    budgetTokens: 2000,
+    idleResetMinutes: 0,
+    getConversation: () => ({ id: activeConvId })
+  });
+
+  // Record traffic in CONV-AAAA
+  c.recordCall('read_file', { path: 'a.js' }, 'a'.repeat(1600), false);
+  const aTokens = c.usage('CONV-AAAA').tokens;
+  assert.ok(aTokens > 350);
+  assert.equal(c.usage('CONV-BBBB').tokens, 0);
+
+  // Switch active conversation to CONV-BBBB and record smaller traffic
+  activeConvId = 'CONV-BBBB';
+  c.recordCall('read_file', { path: 'b.js' }, 'b'.repeat(400), false);
+  const bTokens = c.usage('CONV-BBBB').tokens;
+  assert.ok(bTokens > 80 && bTokens < aTokens);
+  assert.equal(c.usage('CONV-AAAA').tokens, aTokens);
+
+  // Compacting CONV-AAAA resets only CONV-AAAA, leaving CONV-BBBB untouched
+  c.compact({ conversation_id: 'CONV-AAAA', title: 'Conv A', summary: SUMMARY });
+  assert.equal(c.usage('CONV-AAAA').tokens, 0);
+  assert.equal(c.usage('CONV-BBBB').tokens, bTokens);
+
+  // Resetting CONV-BBBB clears CONV-BBBB
+  c.resetMeter('CONV-BBBB');
+  assert.equal(c.usage('CONV-BBBB').tokens, 0);
+});
+
 test('server exposes VizBridge branding, CRLF-safe edit_file, capped list_directory, and context resume over stdio', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
@@ -205,7 +240,7 @@ test('server exposes VizBridge branding, CRLF-safe edit_file, capped list_direct
   assert.doesNotMatch(read, /VizBridge context notice/);
 
   const compacted = await call('compact_context', { title: 'Notes Checkpoint', summary: SUMMARY, next_steps: ['Write tests'] });
-  assert.match(compacted, /Living conversation context updated/);
+  assert.match(compacted, /Living conversation memory updated/);
   const shortMatch = compacted.match(/conversation_id: "(CONV-[0-9A-F]{4})"/);
   assert.ok(shortMatch, 'Expected unique CONV-XXXX ID in compact output');
   const convId1 = shortMatch[1];

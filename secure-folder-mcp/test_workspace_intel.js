@@ -202,7 +202,8 @@ test('App-level and instance-level multi-folder system instructions persist and 
       assert.match(instr, /Global rule: never commit unless requested\./);
       assert.match(instr, /Use clean modular code across all folders\./);
       assert.match(instr, /Only applies to Folder A\./);
-      assert.doesNotMatch(instr, /Only applies to Folder B\./);
+      // Both attached folders are simultaneously active, so Folder B instructions are also injected immediately
+      assert.match(instr, /Only applies to Folder B\./);
 
       // Verify browser_screenshot & relaxed delete_file / execute_command annotations
       const list = await rpc('tools/list', {});
@@ -383,6 +384,201 @@ test('pinned conversation sorts to top, multi-folder intel aggregates all folder
     assert.ok(skA && skB, 'All-folders intel must include project skills from both dirA and dirB');
     assert.equal(skA.description, 'Folded multiline description for skill A.');
     assert.equal(skB.projectFolder, path.resolve(dirB));
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('multiple pinned conversations, simultaneous multi-folder access, HTTP PNG connector icon, and live auth token rotation', async () => {
+  const { spawn } = require('node:child_process');
+  const http = require('node:http');
+  const { findFreePort } = require('../electron/instance-manager');
+
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-multi-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-multi-b-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-multi-home-'));
+  const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
+
+  const httpReq = (port, reqPath, { method = 'GET', headers = {}, body = null } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: reqPath, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        buffer: Buffer.concat(chunks),
+        text: Buffer.concat(chunks).toString('utf8')
+      }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+
+  try {
+    fs.writeFileSync(path.join(dirA, 'a.txt'), 'hello from A\n', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'b_only.txt'), 'hello from B\n', 'utf8');
+
+    const inst = await manager.addInstance({ projectDir: dirA, name: 'Multi Test', autoStart: false });
+    manager.addFolderToInstance(inst.id, dirB);
+
+    // 1. Multiple pinned conversations
+    const c1 = manager.createConversation(inst.id, { title: 'Conv 1', folder: dirA });
+    const c2 = manager.createConversation(inst.id, { title: 'Conv 2', folder: dirB });
+    const c3 = manager.createConversation(inst.id, { title: 'Conv 3 (Unpinned)', folder: dirA });
+    const rt = manager.instances.get(inst.id);
+    rt.conversations.get(c1.id).updatedAt = Date.now() - 20000;
+    rt.conversations.get(c2.id).updatedAt = Date.now() - 10000;
+    rt.conversations.get(c3.id).updatedAt = Date.now() + 30000;
+
+    manager.pinConversation(inst.id, c1.id, true);
+    manager.pinConversation(inst.id, c2.id, true);
+    let snap = manager.getInstance(inst.id);
+    assert.equal(snap.pinnedConversationIds.length, 2);
+    assert.ok(snap.pinnedConversationIds.includes(c1.id) && snap.pinnedConversationIds.includes(c2.id));
+    // Both pinned conversations sort above the newer unpinned c3
+    assert.equal(snap.conversations[0].id, c2.id);
+    assert.equal(snap.conversations[1].id, c1.id);
+    assert.equal(snap.conversations[2].id, c3.id);
+
+    // Unpinning c2 leaves c1 pinned and persists across reload
+    manager.pinConversation(inst.id, c2.id, false);
+    const reloaded = new InstanceManager({ bridgeHomeDir: tmpHome });
+    assert.deepEqual(reloaded.getInstance(inst.id).pinnedConversationIds, [c1.id]);
+
+    // 2. Regenerate auth token in InstanceManager
+    const oldToken = reloaded.getInstance(inst.id).authToken;
+    const rotated = reloaded.regenerateAuthToken(inst.id);
+    assert.notEqual(rotated.authToken, oldToken);
+    assert.equal(rotated.authToken.length, 48);
+    assert.equal(new InstanceManager({ bridgeHomeDir: tmpHome }).getInstance(inst.id).authToken, rotated.authToken);
+
+    // 3. Spawn HTTP MCP server with both dirA & dirB active simultaneously and verify icon + multi-folder + live token rotation
+    const port = await findFreePort(new Set(), 18400);
+    const serverPath = path.join(__dirname, 'server.js');
+    const child = spawn(process.execPath, [serverPath, dirA, '--http', String(port), '--token', oldToken, '--approval-mode', 'turbo'], {
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: {
+        ...process.env,
+        BRIDGE_HOME_DIR: tmpHome,
+        BRIDGE_FOLDERS: JSON.stringify([dirA, dirB])
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('HTTP server failed to start')), 8000);
+      child.stderr.on('data', (chunk) => {
+        if (/listening on/i.test(chunk.toString())) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    try {
+      // Verify /icon.png and /favicon.ico serve real PNG bytes
+      const pngRes = await httpReq(port, '/icon.png');
+      assert.equal(pngRes.status, 200);
+      assert.equal(pngRes.headers['content-type'], 'image/png');
+      assert.equal(pngRes.buffer[0], 0x89);
+      assert.equal(pngRes.buffer[1], 0x50); // 'P'
+
+      const favRes = await httpReq(port, '/favicon.ico');
+      assert.equal(favRes.status, 200);
+      assert.equal(favRes.headers['content-type'], 'image/png');
+
+      // Verify initialize returns HTTPS /icon.png URL even WITHOUT X-Forwarded-Proto (Tailscale Funnel case)
+      const initRes = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Host': 'demo.tailnet.example'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } })
+      });
+      assert.equal(initRes.status, 200);
+      const initJson = JSON.parse(initRes.text);
+      assert.equal(initJson.result.serverInfo.icons[0].src, 'https://demo.tailnet.example/icon.png');
+      assert.equal(initJson.result.serverInfo.icons[0].mimeType, 'image/png');
+      assert.match(initJson.result.instructions || '', /persistent working memory/i);
+
+      // Verify reading a file in dirB works simultaneously without switching active folder (both absolute path and basename/rel)
+      const folderBName = path.basename(dirB);
+      const readByPrefix = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_file', arguments: { path: `${folderBName}/b_only.txt` } } })
+      });
+      assert.match(JSON.parse(readByPrefix.text).result.content[0].text, /hello from B/);
+
+      const readByAutoLookup = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'b_only.txt' } } })
+      });
+      assert.match(JSON.parse(readByAutoLookup.text).result.content[0].text, /hello from B/);
+
+      // Verify live auth token rotation invalidates old token and immediately accepts new token
+      child.send({ type: 'update-auth-token', authToken: rotated.authToken });
+      await new Promise((r) => setTimeout(r, 150));
+      const rejectedOld = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' })
+      });
+      assert.equal(rejectedOld.status, 401);
+
+      const acceptedNew = await httpReq(port, `/mcp?token=${rotated.authToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' })
+      });
+      assert.equal(acceptedNew.status, 200);
+    } finally {
+      child.kill();
+    }
+
+    // 4. Verify deleting & archiving legacy CTX-* conversations permanently removes underlying .md files so they never reappear after reload
+    const compA = reloaded._getCompactorFor(dirA);
+    compA.importCheckpoint({
+      id: '20261207T134400Z-187a',
+      shortId: 'CTX-187A',
+      title: 'Legacy Remotion Test',
+      conversationId: '',
+      folder: dirA,
+      createdAt: Date.now() - 50000,
+      summaryPreview: 'Legacy standalone checkpoint',
+      content: '# Legacy\n\n- Resume ID: CTX-187A\n\n## Summary\nLegacy standalone checkpoint.'
+    }, dirA);
+    compA.importCheckpoint({
+      id: '20261207T135500Z-657f',
+      shortId: 'CTX-657F',
+      title: 'Legacy Archive Test',
+      conversationId: '',
+      folder: dirA,
+      createdAt: Date.now() - 40000,
+      summaryPreview: 'Legacy archive checkpoint',
+      content: '# Legacy Archive\n\n- Resume ID: CTX-657F\n\n## Summary\nLegacy archive checkpoint.'
+    }, dirA);
+
+    const mgrSync = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const syncedConvs = mgrSync.getInstance(inst.id).conversations;
+    const legacyDel = syncedConvs.find((c) => c.id === 'CTX-187A');
+    const legacyArch = syncedConvs.find((c) => c.id === 'CTX-657F');
+    assert.ok(legacyDel && legacyArch, 'Legacy standalone checkpoints should auto-import as conversations');
+
+    // Delete CTX-187A and archive CTX-657F
+    assert.equal(mgrSync.deleteConversation(inst.id, legacyDel.id), true);
+    const archivedRec = mgrSync.archiveConversation(inst.id, legacyArch.id);
+    assert.ok(archivedRec && archivedRec.checkpoints.length >= 1, 'Archived record must preserve checkpoint markdown before active removal');
+
+    // Reload from disk: neither deleted nor archived conversation should reappear!
+    const mgrAfter = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const afterIds = mgrAfter.getInstance(inst.id).conversations.map((c) => c.id);
+    assert.ok(!afterIds.includes('CTX-187A'), 'Deleted CTX-187A must NOT reappear after reload');
+    assert.ok(!afterIds.includes('CTX-657F'), 'Archived CTX-657F must NOT reappear after reload');
   } finally {
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
