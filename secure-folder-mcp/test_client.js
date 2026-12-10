@@ -102,7 +102,7 @@ async function runTests() {
       capabilities: {},
       clientInfo: { name: 'test-client', version: '1.0.0' }
     });
-    console.assert(initRes.result.serverInfo.name === 'Bridge', 'Server name match');
+    console.assert(initRes.result.serverInfo.name === 'VizBridge', 'Server name match');
     console.assert(initRes.result.serverInfo.version === '1.0.14', 'Server version match');
     console.log('   ✓ Initialize succeeded:', initRes.result.serverInfo);
 

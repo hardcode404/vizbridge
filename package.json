@@ -15,6 +15,8 @@
     "secure-folder-mcp/server.js",
     "secure-folder-mcp/attach-input.js",
     "secure-folder-mcp/context-compactor.js",
+    "secure-folder-mcp/home-dir.js",
+    "secure-folder-mcp/workspace-intel.js",
     "secure-folder-mcp/package.json",
     "secure-folder-mcp/configure_tunnel.bat",
     "secure-folder-mcp/configure_tunnel.ps1"

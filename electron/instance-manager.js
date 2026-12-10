@@ -6,7 +6,7 @@ const path = require('node:path');
 const net = require('node:net');
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
-const { spawn, execSync } = require('node:child_process');
+const { spawn, execSync, execFileSync } = require('node:child_process');
 
 const { ensureCloudflaredBinary } = require('../cloudflared');
 const { createTunnelManager } = require('../tunnel-manager');
@@ -17,8 +17,36 @@ const {
   createTailscaleTunnelManager
 } = require('../tailscale-tunnel');
 const { sanitizeExternalMcps, testExternalMcpConfig } = require('../secure-folder-mcp/mcp-hub');
+const { createContextCompactor, generateConversationId } = require('../secure-folder-mcp/context-compactor');
+const { getVizBridgeHomeDir } = require('../secure-folder-mcp/home-dir');
+const {
+  discoverSkills,
+  readSkillContent,
+  discoverProjectRules,
+  saveProjectRuleFile,
+  buildUnifiedDiff,
+  loadStepSnapshot,
+  saveStepSnapshot,
+  deleteConversationSnapshots,
+  getFolderGitStatus
+} = require('../secure-folder-mcp/workspace-intel');
 
 const DEFAULT_SETTINGS = {
+  brandTitle: 'VizBridge',
+  brandIcon: '',
+  theme: 'dark',
+  uiScale: 100,
+  contextBudgetTokens: 512000,
+  contextWarnPct: 70,
+  contextUrgentPct: 90,
+  contextIdleResetMin: 60,
+  contextImageTokens: 1000,
+  listDirMaxPerFolder: 25,
+  extraSkillDirs: [],
+  disabledSkills: [],
+  disabledRules: [],
+  appSystemInstructions: '',
+  relaxedToolHints: false,
   defaultApprovalMode: 'default',
   defaultTunnelProvider: 'cloudflare',
   tailscalePath: '',
@@ -35,8 +63,23 @@ const DEFAULT_SETTINGS = {
   externalMcps: []
 };
 
+function loadDefaultBrandIconDataUri() {
+  for (const p of [
+    path.join(__dirname, '..', 'images', 'vizbridge_logo.svg'),
+    path.join(__dirname, '..', 'images', 'vizbridge_logo.png')
+  ]) {
+    try {
+      if (fs.existsSync(p)) {
+        const mime = p.endsWith('.svg') ? 'image/svg+xml' : 'image/png';
+        return `data:${mime};base64,${fs.readFileSync(p).toString('base64')}`;
+      }
+    } catch (e) {}
+  }
+  return '';
+}
+
 function getBridgeHomeDir(customDir) {
-  return customDir || path.join(os.homedir(), '.bridge');
+  return getVizBridgeHomeDir(customDir);
 }
 
 function getInstancesFilePath() {
@@ -113,9 +156,13 @@ class InstanceManager extends EventEmitter {
     this.instancesFilePath = path.join(this.bridgeHomeDir, 'gui-instances.json');
     this.settingsFilePath = path.join(this.bridgeHomeDir, 'gui-settings.json');
     this.historyDirPath = path.join(this.bridgeHomeDir, 'gui-history');
+    this.conversationsDirPath = path.join(this.bridgeHomeDir, 'gui-conversations');
+    this.archiveFilePath = path.join(this.bridgeHomeDir, 'gui-archived-conversations.json');
+    this.contextStoreDir = path.join(this.bridgeHomeDir, 'context');
     this.cloudflaredBinDir = path.join(this.bridgeHomeDir, 'bin');
     this.settings = { ...DEFAULT_SETTINGS };
     this.instances = new Map();
+    this.archivedConversations = [];
     this.cloudflaredBin = null;
     this.cloudflaredPromise = null;
     this.isShuttingDown = false;
@@ -123,6 +170,7 @@ class InstanceManager extends EventEmitter {
     this.pendingReverts = new Map();
     this._ensureDirs();
     this._loadSettings();
+    this._loadArchivedConversations();
     this._loadPersistedInstances();
   }
 
@@ -135,7 +183,30 @@ class InstanceManager extends EventEmitter {
   }
 
   _sanitizeSettings(raw) {
+    const warnPct = Math.min(95, Math.max(10, Number.isFinite(Number(raw.contextWarnPct)) ? Math.round(Number(raw.contextWarnPct)) : DEFAULT_SETTINGS.contextWarnPct));
+    let urgentPct = Math.min(100, Math.max(20, Number.isFinite(Number(raw.contextUrgentPct)) ? Math.round(Number(raw.contextUrgentPct)) : DEFAULT_SETTINGS.contextUrgentPct));
+    if (urgentPct < warnPct + 5) urgentPct = Math.min(100, warnPct + 5);
+    const brandTitleRaw = typeof raw.brandTitle === 'string' ? raw.brandTitle.trim() : '';
+    const brandIconRaw = typeof raw.brandIcon === 'string' ? raw.brandIcon.trim() : '';
+    const safeBrandIcon = /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/.test(brandIconRaw) && brandIconRaw.length <= 512000
+      ? brandIconRaw
+      : '';
     return {
+      brandTitle: brandTitleRaw.slice(0, 60) || DEFAULT_SETTINGS.brandTitle,
+      brandIcon: safeBrandIcon,
+      theme: ['dark', 'light', 'system'].includes(raw.theme) ? raw.theme : DEFAULT_SETTINGS.theme,
+      uiScale: Math.min(130, Math.max(85, Number.isFinite(Number(raw.uiScale)) ? Math.round(Number(raw.uiScale)) : DEFAULT_SETTINGS.uiScale)),
+      contextBudgetTokens: Math.min(2000000, Math.max(0, Number.isFinite(Number(raw.contextBudgetTokens)) ? Math.round(Number(raw.contextBudgetTokens)) : DEFAULT_SETTINGS.contextBudgetTokens)),
+      contextWarnPct: warnPct,
+      contextUrgentPct: urgentPct,
+      contextIdleResetMin: Math.min(1440, Math.max(0, Number.isFinite(Number(raw.contextIdleResetMin)) ? Math.round(Number(raw.contextIdleResetMin)) : DEFAULT_SETTINGS.contextIdleResetMin)),
+      contextImageTokens: Math.min(20000, Math.max(0, Number.isFinite(Number(raw.contextImageTokens)) ? Math.round(Number(raw.contextImageTokens)) : DEFAULT_SETTINGS.contextImageTokens)),
+      listDirMaxPerFolder: Math.min(500, Math.max(0, Number.isFinite(Number(raw.listDirMaxPerFolder)) ? Math.round(Number(raw.listDirMaxPerFolder)) : DEFAULT_SETTINGS.listDirMaxPerFolder)),
+      extraSkillDirs: Array.isArray(raw.extraSkillDirs) ? raw.extraSkillDirs.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 20) : [],
+      disabledSkills: Array.isArray(raw.disabledSkills) ? Array.from(new Set(raw.disabledSkills.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))).slice(0, 200) : [],
+      disabledRules: Array.isArray(raw.disabledRules) ? Array.from(new Set(raw.disabledRules.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))).slice(0, 200) : [],
+      appSystemInstructions: typeof raw.appSystemInstructions === 'string' ? raw.appSystemInstructions.slice(0, 24000) : '',
+      relaxedToolHints: Boolean(raw.relaxedToolHints),
       defaultApprovalMode: ['default', 'auto', 'review', 'turbo'].includes(raw.defaultApprovalMode)
         ? raw.defaultApprovalMode
         : DEFAULT_SETTINGS.defaultApprovalMode,
@@ -155,6 +226,10 @@ class InstanceManager extends EventEmitter {
         : DEFAULT_SETTINGS.screenshotResolution,
       externalMcps: sanitizeExternalMcps(raw.externalMcps || [])
     };
+  }
+
+  getEffectiveBrandIcon() {
+    return this.settings.brandIcon || loadDefaultBrandIconDataUri();
   }
 
   getSettings() {
@@ -193,7 +268,47 @@ class InstanceManager extends EventEmitter {
           type: 'update-external-mcps',
           externalMcps: this.settings.externalMcps || []
         });
+        inst.serverProcess?.send({
+          type: 'update-branding',
+          brandTitle: this.settings.brandTitle,
+          brandIcon: this.getEffectiveBrandIcon()
+        });
+        inst.serverProcess?.send({
+          type: 'update-context-settings',
+          budgetTokens: this.settings.contextBudgetTokens,
+          warnPct: this.settings.contextWarnPct,
+          urgentPct: this.settings.contextUrgentPct,
+          imageTokens: this.settings.contextImageTokens,
+          idleResetMinutes: this.settings.contextIdleResetMin,
+          listDirMaxPerFolder: this.settings.listDirMaxPerFolder
+        });
+        inst.serverProcess?.send({
+          type: 'update-skill-dirs',
+          dirs: this.settings.extraSkillDirs || []
+        });
+        inst.serverProcess?.send({
+          type: 'update-instructions',
+          appInstructions: this.settings.appSystemInstructions || '',
+          instanceInstructions: inst.config.customInstructions || []
+        });
+        inst.serverProcess?.send({
+          type: 'update-tool-hints',
+          relaxedToolHints: Boolean(this.settings.relaxedToolHints)
+        });
+        inst.serverProcess?.send({
+          type: 'update-disabled-intel',
+          disabledSkills: this.settings.disabledSkills || [],
+          disabledRules: this.settings.disabledRules || []
+        });
       } catch (e) {}
+      inst.contextUsage = {
+        ...inst.contextUsage,
+        budget: this.settings.contextBudgetTokens,
+        warnRatio: this.settings.contextWarnPct / 100,
+        urgentRatio: this.settings.contextUrgentPct / 100,
+        ratio: this.settings.contextBudgetTokens > 0 ? (inst.contextUsage.tokens || 0) / this.settings.contextBudgetTokens : 0
+      };
+      this._emitState(inst.config.id);
     }
     this.emit('settings-updated', this.getSettings());
     return this.getSettings();
@@ -202,7 +317,175 @@ class InstanceManager extends EventEmitter {
   _ensureDirs() {
     fs.mkdirSync(this.bridgeHomeDir, { recursive: true });
     fs.mkdirSync(this.historyDirPath, { recursive: true });
+    fs.mkdirSync(this.conversationsDirPath, { recursive: true });
+    fs.mkdirSync(this.contextStoreDir, { recursive: true });
     fs.mkdirSync(this.cloudflaredBinDir, { recursive: true });
+  }
+
+  _getCompactorFor(folderPath) {
+    return createContextCompactor({
+      getRoot: () => folderPath,
+      storeDir: this.contextStoreDir,
+      budgetTokens: this.settings.contextBudgetTokens,
+      brandTitle: this.settings.brandTitle
+    });
+  }
+
+  _getConversationsFile(id) {
+    return path.join(this.conversationsDirPath, `${id}.json`);
+  }
+
+  _loadConversationsForInstance(inst) {
+    const file = this._getConversationsFile(inst.config.id);
+    if (!fs.existsSync(file)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const list = Array.isArray(parsed.conversations) ? parsed.conversations : [];
+      for (const c of list) {
+        if (!c || !c.id) continue;
+        inst.conversations.set(c.id, {
+          id: String(c.id),
+          title: String(c.title || c.id),
+          folder: c.folder ? path.resolve(String(c.folder)) : inst.config.projectDir,
+          createdAt: c.createdAt || Date.now(),
+          updatedAt: c.updatedAt || c.createdAt || Date.now(),
+          steps: Array.isArray(c.steps) ? c.steps : [],
+          plan: Array.isArray(c.plan) ? c.plan : [],
+          latestCheckpointId: c.latestCheckpointId || '',
+          latestShortId: c.latestShortId || '',
+          legacyIds: Array.isArray(c.legacyIds) ? c.legacyIds : [],
+          summaryPreview: c.summaryPreview || ''
+        });
+      }
+    } catch (e) {}
+  }
+
+  _saveConversationsForInstance(inst) {
+    try {
+      this._ensureDirs();
+      const list = Array.from(inst.conversations.values()).map((c) => ({
+        id: c.id,
+        title: c.title,
+        folder: c.folder,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        steps: Array.isArray(c.steps) ? c.steps.slice(-150) : [],
+        plan: Array.isArray(c.plan) ? c.plan : [],
+        latestCheckpointId: c.latestCheckpointId || '',
+        latestShortId: c.latestShortId || '',
+        legacyIds: Array.isArray(c.legacyIds) ? c.legacyIds : [],
+        summaryPreview: c.summaryPreview || ''
+      }));
+      fs.writeFileSync(
+        this._getConversationsFile(inst.config.id),
+        JSON.stringify({ conversations: list }, null, 2),
+        'utf8'
+      );
+    } catch (e) {}
+  }
+
+  _loadArchivedConversations() {
+    if (!fs.existsSync(this.archiveFilePath)) {
+      this.archivedConversations = [];
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.archiveFilePath, 'utf8'));
+      this.archivedConversations = Array.isArray(parsed.archived) ? parsed.archived : [];
+    } catch (e) {
+      this.archivedConversations = [];
+    }
+  }
+
+  _saveArchivedConversations() {
+    try {
+      this._ensureDirs();
+      fs.writeFileSync(
+        this.archiveFilePath,
+        JSON.stringify({ archived: this.archivedConversations.slice(0, 200) }, null, 2),
+        'utf8'
+      );
+    } catch (e) {}
+  }
+
+  _collectCheckpointsForInstance(inst) {
+    const folders = Array.isArray(inst.config.folders) && inst.config.folders.length
+      ? inst.config.folders
+      : [inst.config.projectDir];
+    const seen = new Set();
+    const all = [];
+    for (const folder of folders) {
+      const comp = this._getCompactorFor(folder);
+      const entries = comp.listCheckpointEntries(folder);
+      for (const e of entries) {
+        const key = `${folder.toLowerCase()}::${e.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        all.push({ ...e, folder: e.folder || folder });
+      }
+    }
+    return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }
+
+  _syncConversationsFromCheckpoints(inst, checkpoints) {
+    let changed = false;
+    for (const cp of checkpoints) {
+      const cid = cp.conversationId || cp.shortId || cp.id;
+      if (!cid) continue;
+      let conv = inst.conversations.get(cid);
+      if (!conv) {
+        // Check if an existing conversation already claims this legacy checkpoint id
+        for (const existing of inst.conversations.values()) {
+          if (
+            existing.latestCheckpointId === cp.id ||
+            (Array.isArray(existing.legacyIds) && existing.legacyIds.includes(cp.id))
+          ) {
+            conv = existing;
+            break;
+          }
+        }
+      }
+      if (!conv) {
+        const legacyIds = Array.from(new Set([cp.id, cp.shortId].filter((x) => x && x !== cid)));
+        conv = {
+          id: cid,
+          title: cp.title || cid,
+          folder: cp.folder || inst.config.projectDir,
+          createdAt: cp.createdAt || Date.now(),
+          updatedAt: cp.createdAt || Date.now(),
+          steps: [],
+          plan: [],
+          latestCheckpointId: cp.id,
+          latestShortId: /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(cid) ? cid.toUpperCase() : (cp.shortId || ''),
+          legacyIds,
+          summaryPreview: cp.summaryPreview || ''
+        };
+        inst.conversations.set(cid, conv);
+        changed = true;
+      } else {
+        if (!Array.isArray(conv.legacyIds)) conv.legacyIds = [];
+        for (const lid of [cp.id, cp.shortId]) {
+          if (lid && lid !== conv.id && !conv.legacyIds.includes(lid)) {
+            conv.legacyIds.push(lid);
+            changed = true;
+          }
+        }
+        if (!conv.latestCheckpointId || (cp.createdAt || 0) >= (conv.updatedAt || 0)) {
+          if (conv.latestCheckpointId !== cp.id) {
+            conv.latestCheckpointId = cp.id;
+            conv.latestShortId = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id)
+              ? conv.id.toUpperCase()
+              : (cp.shortId || conv.latestShortId || '');
+            changed = true;
+          }
+          if (cp.summaryPreview && conv.summaryPreview !== cp.summaryPreview) {
+            conv.summaryPreview = cp.summaryPreview;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) this._saveConversationsForInstance(inst);
   }
 
   _loadPersistedInstances() {
@@ -215,6 +498,9 @@ class InstanceManager extends EventEmitter {
         if (!item || !item.id || !item.projectDir) continue;
         const runtime = this._createRuntimeState(item);
         this._loadHistoryForInstance(runtime);
+        this._loadConversationsForInstance(runtime);
+        const cps = this._collectCheckpointsForInstance(runtime);
+        this._syncConversationsFromCheckpoints(runtime, cps);
         this.instances.set(runtime.config.id, runtime);
       }
     } catch (e) {
@@ -287,6 +573,18 @@ class InstanceManager extends EventEmitter {
       tunnelToken: String(cfg.tunnelToken || ''),
       fixedPublicUrl: String(cfg.fixedPublicUrl || ''),
       lastPublicUrl: String(cfg.lastPublicUrl || ''),
+      pinnedConversationId: String(cfg.pinnedConversationId || ''),
+      allowedCommands: Array.isArray(cfg.allowedCommands) ? cfg.allowedCommands.filter((s) => typeof s === 'string' && s.trim()) : [],
+      customInstructions: Array.isArray(cfg.customInstructions)
+        ? cfg.customInstructions.filter((x) => x && typeof x === 'object' && x.id).map((x) => ({
+            id: String(x.id),
+            title: String(x.title || 'Custom Instruction').slice(0, 120),
+            targetFolder: x.targetFolder && x.targetFolder !== 'all' ? path.resolve(String(x.targetFolder)) : 'all',
+            enabled: x.enabled !== false,
+            content: String(x.content || '').slice(0, 16000),
+            updatedAt: Number(x.updatedAt) || Date.now()
+          }))
+        : [],
       autoStart: cfg.autoStart !== false,
       createdAt: cfg.createdAt || Date.now()
     };
@@ -306,7 +604,17 @@ class InstanceManager extends EventEmitter {
       logs: [],
       changeLog: new Map(), // live session file changes (revertable while server is online)
       history: [], // persisted rollback/change history entries
-      conversations: new Map(), // per-conversation step timelines
+      conversations: new Map(), // per-conversation step timelines (persisted across restarts)
+      contextUsage: {
+        tokens: 0,
+        budget: this.settings.contextBudgetTokens,
+        warnRatio: this.settings.contextWarnPct / 100,
+        urgentRatio: this.settings.contextUrgentPct / 100,
+        ratio: 0,
+        calls: 0,
+        sinceCheckpoint: null
+      },
+      liveActivity: null, // { active, tool, detail, ts }
       commands: new Map(), // active/recent commands from server.js
       approvals: [], // pending approval requests
       errorMessage: '',
@@ -320,11 +628,45 @@ class InstanceManager extends EventEmitter {
     const mcpUrl = activeUrl ? `${activeUrl}/mcp?token=${c.authToken}` : '';
     const localMcpUrl = `http://127.0.0.1:${c.port}/mcp?token=${c.authToken}`;
 
+    const checkpoints = this._collectCheckpointsForInstance(inst);
+    const cpByConv = new Map();
+    for (const cp of checkpoints) {
+      if (!cp.conversationId) continue;
+      if (!cpByConv.has(cp.conversationId)) cpByConv.set(cp.conversationId, []);
+      cpByConv.get(cp.conversationId).push(cp);
+    }
+    const pinnedId = c.pinnedConversationId || '';
+    const conversationsList = Array.from(inst.conversations.values())
+      .map((conv) => {
+        const linked = cpByConv.get(conv.id) || [];
+        const latest = linked[0] || null;
+        return {
+          ...conv,
+          latestCheckpointId: latest ? latest.id : (conv.latestCheckpointId || ''),
+          latestShortId: latest ? (latest.shortId || '') : (conv.latestShortId || ''),
+          checkpointCount: linked.length,
+          checkpoints: linked
+        };
+      })
+      .sort((a, b) => {
+        const aPin = pinnedId && a.id === pinnedId ? 1 : 0;
+        const bPin = pinnedId && b.id === pinnedId ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+      });
+
+    const folderGit = {};
+    const foldersList = Array.isArray(c.folders) ? c.folders : [c.projectDir];
+    for (const f of foldersList) {
+      folderGit[f] = getFolderGitStatus(f);
+    }
+
     return {
       id: c.id,
       name: c.name,
       projectDir: c.projectDir,
-      folders: Array.isArray(c.folders) ? c.folders : [c.projectDir],
+      folders: foldersList,
+      folderGit,
       port: c.port,
       authToken: c.authToken,
       approvalMode: c.approvalMode,
@@ -333,6 +675,9 @@ class InstanceManager extends EventEmitter {
       tunnelMode: c.tunnelMode,
       fixedPublicUrl: c.fixedPublicUrl,
       lastPublicUrl: c.lastPublicUrl,
+      pinnedConversationId: c.pinnedConversationId || '',
+      allowedCommands: Array.isArray(c.allowedCommands) ? c.allowedCommands : [],
+      customInstructions: Array.isArray(c.customInstructions) ? c.customInstructions : [],
       autoStart: c.autoStart,
       createdAt: c.createdAt,
       serverStatus: inst.serverStatus,
@@ -342,10 +687,13 @@ class InstanceManager extends EventEmitter {
       localMcpUrl,
       errorMessage: inst.errorMessage,
       tunnelActionUrl: inst.tunnelActionUrl || '',
+      liveActivity: inst.liveActivity,
       logs: inst.logs,
       liveFiles: Array.from(inst.changeLog.values()),
       history: inst.history,
-      conversations: Array.from(inst.conversations.values()).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)),
+      conversations: conversationsList,
+      checkpoints,
+      contextUsage: inst.contextUsage,
       commands: Array.from(inst.commands.values()),
       approvals: inst.approvals
     };
@@ -540,6 +888,24 @@ class InstanceManager extends EventEmitter {
         env: {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
+          BRIDGE_HOME_DIR: this.bridgeHomeDir,
+          BRIDGE_PINNED_CONVERSATION: inst.config.pinnedConversationId || '',
+          BRIDGE_ALLOWED_COMMANDS: JSON.stringify(inst.config.allowedCommands || []),
+          BRIDGE_EXTRA_SKILL_DIRS: JSON.stringify(this.settings.extraSkillDirs || []),
+          BRIDGE_DISABLED_SKILLS: JSON.stringify(this.settings.disabledSkills || []),
+          BRIDGE_DISABLED_RULES: JSON.stringify(this.settings.disabledRules || []),
+          BRIDGE_APP_INSTRUCTIONS: this.settings.appSystemInstructions || '',
+          BRIDGE_INSTANCE_INSTRUCTIONS: JSON.stringify(inst.config.customInstructions || []),
+          BRIDGE_RELAXED_TOOL_HINTS: this.settings.relaxedToolHints ? '1' : '0',
+          BRIDGE_CONTEXT_DIR: this.contextStoreDir,
+          BRIDGE_BRAND_TITLE: this.settings.brandTitle || 'VizBridge',
+          BRIDGE_BRAND_ICON: this.getEffectiveBrandIcon(),
+          BRIDGE_CONTEXT_BUDGET: String(this.settings.contextBudgetTokens),
+          BRIDGE_CONTEXT_WARN_PCT: String(this.settings.contextWarnPct),
+          BRIDGE_CONTEXT_URGENT_PCT: String(this.settings.contextUrgentPct),
+          BRIDGE_CONTEXT_IDLE_RESET_MIN: String(this.settings.contextIdleResetMin),
+          BRIDGE_CONTEXT_IMAGE_TOKENS: String(this.settings.contextImageTokens),
+          BRIDGE_LIST_DIR_MAX_PER_FOLDER: String(this.settings.listDirMaxPerFolder),
           BRIDGE_BROWSER_ENABLED: this.settings.enableBrowserTool ? '1' : '0',
           BRIDGE_BROWSER_ALLOW_EXTERNAL: this.settings.browserAllowExternalUrls ? '1' : '0',
           BRIDGE_SCREENSHOT_RESOLUTION: this.settings.screenshotResolution,
@@ -565,7 +931,13 @@ class InstanceManager extends EventEmitter {
         this._pushLog(inst, 'server', 'info', line);
       }
       if (justOnline) {
-        try { child.send({ type: 'snapshot-request' }); } catch (e) {}
+        try {
+          child.send({ type: 'snapshot-request' });
+          child.send({
+            type: 'hydrate-conversations',
+            conversations: Array.from(inst.conversations.values())
+          });
+        } catch (e) {}
         this._emitState(inst.config.id);
       }
     });
@@ -785,6 +1157,7 @@ class InstanceManager extends EventEmitter {
         action: String(msg.action || 'Action'),
         detail: String(msg.detail || ''),
         reason: String(msg.reason || ''),
+        commandPrefix: String(msg.commandPrefix || ''),
         receivedAt: Date.now()
       });
       this._emitState(id);
@@ -815,12 +1188,21 @@ class InstanceManager extends EventEmitter {
         if (conv && Array.isArray(msg.steps)) {
           conv.steps = msg.steps;
           conv.updatedAt = Date.now();
+          this._saveConversationsForInstance(inst);
         }
         this._pushLog(inst, 'system', 'info', `Rolled back ${msg.revertedCount} step(s) in conversation "${conv ? conv.title : msg.conversationId}".`);
       } else {
         this._pushLog(inst, 'system', 'error', `Conversation rollback failed: ${msg.error || 'Unknown error'}`);
       }
       try { inst.serverProcess?.send({ type: 'snapshot-request' }); } catch (e) {}
+      this._emitState(id);
+    } else if (msg.type === 'agent-activity') {
+      inst.liveActivity = msg.active
+        ? { active: true, tool: msg.tool || '', detail: msg.detail || '', ts: msg.ts || Date.now() }
+        : { active: false, tool: msg.tool || '', detail: msg.detail || '', ts: msg.ts || Date.now() };
+      this._emitState(id);
+    } else if (msg.type === 'context-usage' && msg.usage) {
+      inst.contextUsage = { ...inst.contextUsage, ...msg.usage };
       this._emitState(id);
     } else if (msg.type === 'activity') {
       this._handleActivityEvent(inst, msg);
@@ -904,17 +1286,25 @@ class InstanceManager extends EventEmitter {
       }
     } else if (evt.kind === 'conversation-start' && evt.conversation) {
       const c = evt.conversation;
-      if (!inst.conversations.has(c.id)) {
+      const existing = inst.conversations.get(c.id);
+      if (!existing) {
         inst.conversations.set(c.id, {
           id: c.id,
           title: c.title || c.id,
           folder: c.folder || inst.config.projectDir,
           createdAt: c.createdAt || now,
           updatedAt: c.updatedAt || now,
-          steps: []
+          steps: [],
+          latestCheckpointId: '',
+          latestShortId: ''
         });
-        this._emitState(inst.config.id);
+      } else {
+        if (c.title) existing.title = c.title;
+        if (c.folder) existing.folder = c.folder;
+        existing.updatedAt = c.updatedAt || now;
       }
+      this._saveConversationsForInstance(inst);
+      this._emitState(inst.config.id);
     } else if (evt.kind === 'conversation-step' && evt.conversation && evt.step) {
       const c = evt.conversation;
       let conv = inst.conversations.get(c.id);
@@ -925,7 +1315,9 @@ class InstanceManager extends EventEmitter {
           folder: c.folder || inst.config.projectDir,
           createdAt: c.createdAt || now,
           updatedAt: c.updatedAt || now,
-          steps: []
+          steps: [],
+          latestCheckpointId: '',
+          latestShortId: ''
         };
         inst.conversations.set(c.id, conv);
       }
@@ -933,6 +1325,49 @@ class InstanceManager extends EventEmitter {
       conv.folder = c.folder || conv.folder;
       conv.updatedAt = c.updatedAt || now;
       conv.steps.push(evt.step);
+      this._saveConversationsForInstance(inst);
+      this._emitState(inst.config.id);
+    } else if (evt.kind === 'checkpoint-saved' && evt.checkpoint) {
+      const cp = evt.checkpoint;
+      if (cp.conversationId) {
+        let conv = inst.conversations.get(cp.conversationId);
+        if (!conv) {
+          conv = {
+            id: cp.conversationId,
+            title: cp.title || cp.conversationId,
+            folder: cp.folder || inst.config.projectDir,
+            createdAt: cp.createdAt || now,
+            updatedAt: cp.createdAt || now,
+            steps: [],
+            plan: [],
+            latestCheckpointId: cp.id,
+            latestShortId: cp.shortId || cp.conversationId,
+            legacyIds: [cp.id, cp.shortId].filter((x) => x && x !== cp.conversationId),
+            summaryPreview: cp.summaryPreview || ''
+          };
+          inst.conversations.set(cp.conversationId, conv);
+        } else {
+          if (cp.title && (!conv.title || /^(Conversation \d+|.+\sSession(\s\d+)?)$/i.test(conv.title))) {
+            conv.title = cp.title;
+          }
+          conv.latestCheckpointId = cp.id;
+          conv.latestShortId = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id)
+            ? conv.id.toUpperCase()
+            : (cp.shortId || conv.latestShortId || '');
+          if (cp.summaryPreview) conv.summaryPreview = cp.summaryPreview;
+          conv.updatedAt = cp.createdAt || now;
+        }
+        this._saveConversationsForInstance(inst);
+      }
+      this._pushLog(inst, 'system', 'info', `Updated living context for ${cp.shortId || cp.id}: "${cp.title || 'Untitled'}"`);
+      this._emitState(inst.config.id);
+    } else if (evt.kind === 'plan-updated' && Array.isArray(evt.plan)) {
+      const conv = evt.conversationId ? inst.conversations.get(evt.conversationId) : null;
+      if (conv) {
+        conv.plan = evt.plan;
+        conv.updatedAt = now;
+        this._saveConversationsForInstance(inst);
+      }
       this._emitState(inst.config.id);
     } else if (evt.kind === 'cmd-exit') {
       const cmd = inst.commands.get(String(evt.id));
@@ -1052,26 +1487,119 @@ class InstanceManager extends EventEmitter {
     return getTailscaleStatus(findTailscaleBinary(this.settings.tailscalePath));
   }
 
+  _buildArchiveRecord(inst, conv, allCheckpoints) {
+    const linked = allCheckpoints.filter((cp) => cp.conversationId === conv.id);
+    const bundledCheckpoints = [];
+    for (const cp of linked) {
+      const comp = this._getCompactorFor(cp.folder || conv.folder || inst.config.projectDir);
+      const full = comp.getCheckpointContent(cp.id, cp.folder || conv.folder || inst.config.projectDir);
+      if (full) bundledCheckpoints.push(full);
+    }
+    const latest = bundledCheckpoints[0] || linked[0] || null;
+    const steps = Array.isArray(conv.steps) ? conv.steps.slice(-150) : [];
+    const stepSnapshots = [];
+    for (const s of steps) {
+      const snap = loadStepSnapshot(this.bridgeHomeDir, conv.id, s.id);
+      if (snap) stepSnapshots.push(snap);
+    }
+    return {
+      archiveId: `arch-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      conversationId: conv.id,
+      title: conv.title || (latest && latest.title) || conv.id,
+      folder: conv.folder || inst.config.projectDir,
+      sourceInstanceId: inst.config.id,
+      sourceInstanceName: inst.config.name,
+      createdAt: conv.createdAt || Date.now(),
+      updatedAt: conv.updatedAt || Date.now(),
+      archivedAt: Date.now(),
+      latestCheckpointId: latest ? latest.id : (conv.latestCheckpointId || ''),
+      latestShortId: latest ? (latest.shortId || '') : (conv.latestShortId || ''),
+      steps,
+      plan: Array.isArray(conv.plan) ? conv.plan : [],
+      stepSnapshots,
+      checkpoints: bundledCheckpoints
+    };
+  }
+
   async deleteInstance(id) {
     const inst = this.instances.get(id);
     if (!inst) return false;
     await this.stopInstance(id, { persistStopped: false });
+
+    const allCheckpoints = this._collectCheckpointsForInstance(inst);
+    const archivedConvIds = new Set();
+    let archivedCount = 0;
+    for (const conv of inst.conversations.values()) {
+      const rec = this._buildArchiveRecord(inst, conv, allCheckpoints);
+      this.archivedConversations.unshift(rec);
+      archivedConvIds.add(conv.id);
+      archivedCount++;
+    }
+    const orphanCheckpoints = allCheckpoints.filter((cp) => !cp.conversationId || !archivedConvIds.has(cp.conversationId));
+    if (orphanCheckpoints.length > 0) {
+      const byFolder = new Map();
+      for (const cp of orphanCheckpoints) {
+        const f = cp.folder || inst.config.projectDir;
+        if (!byFolder.has(f)) byFolder.set(f, []);
+        const comp = this._getCompactorFor(f);
+        const full = comp.getCheckpointContent(cp.id, f);
+        if (full) byFolder.get(f).push(full);
+      }
+      for (const [folder, cps] of byFolder.entries()) {
+        if (!cps.length) continue;
+        const latest = cps[0];
+        this.archivedConversations.unshift({
+          archiveId: `arch-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          conversationId: latest.conversationId || `conv-${crypto.randomBytes(3).toString('hex')}`,
+          title: latest.title || `${inst.config.name} — Saved Context`,
+          folder,
+          sourceInstanceId: inst.config.id,
+          sourceInstanceName: inst.config.name,
+          createdAt: latest.createdAt || Date.now(),
+          updatedAt: latest.createdAt || Date.now(),
+          archivedAt: Date.now(),
+          latestCheckpointId: latest.id,
+          latestShortId: latest.shortId || '',
+          steps: [],
+          checkpoints: cps
+        });
+        archivedCount++;
+      }
+    }
+    if (archivedCount > 0) {
+      this._saveArchivedConversations();
+      this.emit('archive-updated', this.listArchivedConversations());
+    }
+
     this.instances.delete(id);
     this._savePersistedInstances();
     try {
       const histFile = this._getHistoryFile(id);
       if (fs.existsSync(histFile)) fs.unlinkSync(histFile);
+      const convFile = this._getConversationsFile(id);
+      if (fs.existsSync(convFile)) fs.unlinkSync(convFile);
     } catch (e) {}
     this.emit('instance-deleted', id);
     return true;
   }
 
-  answerApproval(id, approvalId, approved) {
+  answerApproval(id, approvalId, approved, { alwaysAllowPrefix = '' } = {}) {
     const inst = this.instances.get(id);
     if (!inst) return false;
     const idx = inst.approvals.findIndex((a) => a.id === approvalId);
     if (idx === -1) return false;
     const [req] = inst.approvals.splice(idx, 1);
+    const prefix = approved ? String(alwaysAllowPrefix || '').trim() : '';
+    if (prefix) {
+      if (!Array.isArray(inst.config.allowedCommands)) inst.config.allowedCommands = [];
+      if (!inst.config.allowedCommands.some((c) => c.toLowerCase() === prefix.toLowerCase())) {
+        inst.config.allowedCommands.push(prefix);
+        this._savePersistedInstances();
+        try {
+          inst.serverProcess?.send({ type: 'update-allowed-commands', commands: inst.config.allowedCommands });
+        } catch (e) {}
+      }
+    }
     try {
       inst.serverProcess?.send({ type: 'approval-response', id: req.id, approved: Boolean(approved) });
     } catch (e) {}
@@ -1251,11 +1779,521 @@ class InstanceManager extends EventEmitter {
     });
   }
 
+  createConversation(id, { title, folder } = {}) {
+    const inst = this.instances.get(id);
+    if (!inst) throw new Error('Instance not found');
+    const cleanTitle = String(title || '').trim() || `Conversation ${inst.conversations.size + 1}`;
+    const targetFolder = folder ? path.resolve(String(folder)) : inst.config.projectDir;
+    const convId = generateConversationId(inst.conversations);
+    const now = Date.now();
+    const conv = {
+      id: convId,
+      title: cleanTitle,
+      folder: targetFolder,
+      createdAt: now,
+      updatedAt: now,
+      steps: [],
+      plan: [],
+      latestCheckpointId: '',
+      latestShortId: convId,
+      legacyIds: [],
+      summaryPreview: ''
+    };
+    inst.conversations.set(convId, conv);
+    this._saveConversationsForInstance(inst);
+    try {
+      inst.serverProcess?.send({ type: 'hydrate-conversations', conversations: [conv] });
+    } catch (e) {}
+    this._emitState(id);
+    return conv;
+  }
+
+  renameConversation(id, conversationId, newTitle) {
+    const inst = this.instances.get(id);
+    if (!inst) return false;
+    const conv = inst.conversations.get(conversationId);
+    if (!conv) return false;
+    const clean = String(newTitle || '').trim();
+    if (!clean) return false;
+    conv.title = clean;
+    conv.updatedAt = Date.now();
+    this._saveConversationsForInstance(inst);
+    try {
+      inst.serverProcess?.send({ type: 'rename-conversation', conversationId, title: clean });
+    } catch (e) {}
+    this._emitState(id);
+    return true;
+  }
+
+  archiveConversation(id, conversationId) {
+    const inst = this.instances.get(id);
+    if (!inst) return null;
+    const conv = inst.conversations.get(conversationId);
+    if (!conv) return null;
+    const allCheckpoints = this._collectCheckpointsForInstance(inst);
+    const rec = this._buildArchiveRecord(inst, conv, allCheckpoints);
+    this.archivedConversations.unshift(rec);
+    this._saveArchivedConversations();
+    inst.conversations.delete(conversationId);
+    this._saveConversationsForInstance(inst);
+    this._pushLog(inst, 'system', 'info', `Archived conversation "${conv.title}" (${conv.id}).`);
+    this._emitState(id);
+    this.emit('archive-updated', this.listArchivedConversations());
+    return rec;
+  }
+
+  listArchivedConversations() {
+    return this.archivedConversations.map((a) => ({
+      ...a,
+      checkpointCount: Array.isArray(a.checkpoints) ? a.checkpoints.length : 0
+    }));
+  }
+
+  restoreArchivedConversation(archiveId, targetInstanceId, { addFolder = true } = {}) {
+    const idx = this.archivedConversations.findIndex((a) => a.archiveId === archiveId);
+    if (idx === -1) throw new Error('Archived conversation not found.');
+    const targetInst = this.instances.get(targetInstanceId);
+    if (!targetInst) throw new Error('Target instance not found.');
+
+    const archived = this.archivedConversations[idx];
+    let targetFolder = targetInst.config.projectDir;
+    if (archived.folder && fs.existsSync(archived.folder)) {
+      const resolvedFolder = path.resolve(archived.folder);
+      const alreadyAttached = targetInst.config.folders.some((f) => f.toLowerCase() === resolvedFolder.toLowerCase());
+      if (alreadyAttached) {
+        targetFolder = resolvedFolder;
+      } else if (addFolder) {
+        this.addFolderToInstance(targetInstanceId, resolvedFolder);
+        targetFolder = resolvedFolder;
+      }
+    }
+
+    let convId = archived.conversationId || generateConversationId(targetInst.conversations);
+    if (targetInst.conversations.has(convId)) {
+      convId = generateConversationId(targetInst.conversations);
+    }
+
+    const comp = this._getCompactorFor(targetFolder);
+    let latestCp = null;
+    if (Array.isArray(archived.checkpoints)) {
+      for (const cp of archived.checkpoints) {
+        const imported = comp.importCheckpoint({ ...cp, conversationId: convId, folder: targetFolder }, targetFolder);
+        if (imported && (!latestCp || (imported.createdAt || 0) >= (latestCp.createdAt || 0))) {
+          latestCp = imported;
+        }
+      }
+    }
+
+    if (Array.isArray(archived.stepSnapshots)) {
+      for (const snap of archived.stepSnapshots) {
+        if (snap && snap.stepId) {
+          saveStepSnapshot(this.bridgeHomeDir, convId, snap.stepId, snap);
+        }
+      }
+    }
+    const restoredConv = {
+      id: convId,
+      title: archived.title || convId,
+      folder: targetFolder,
+      createdAt: archived.createdAt || Date.now(),
+      updatedAt: Date.now(),
+      steps: Array.isArray(archived.steps) ? archived.steps : [],
+      plan: Array.isArray(archived.plan) ? archived.plan : [],
+      latestCheckpointId: latestCp ? latestCp.id : (archived.latestCheckpointId || ''),
+      latestShortId: latestCp ? (latestCp.shortId || '') : (archived.latestShortId || '')
+    };
+
+    targetInst.conversations.set(convId, restoredConv);
+    this._saveConversationsForInstance(targetInst);
+    this.archivedConversations.splice(idx, 1);
+    this._saveArchivedConversations();
+
+    try {
+      targetInst.serverProcess?.send({ type: 'hydrate-conversations', conversations: [restoredConv] });
+    } catch (e) {}
+    this._pushLog(targetInst, 'system', 'info', `Restored archived conversation "${restoredConv.title}" (${restoredConv.latestShortId || restoredConv.id}).`);
+    this._emitState(targetInstanceId);
+    this.emit('archive-updated', this.listArchivedConversations());
+    return restoredConv;
+  }
+
+  deleteArchivedConversation(archiveId) {
+    const before = this.archivedConversations.length;
+    this.archivedConversations = this.archivedConversations.filter((a) => a.archiveId !== archiveId);
+    if (this.archivedConversations.length === before) return false;
+    this._saveArchivedConversations();
+    this.emit('archive-updated', this.listArchivedConversations());
+    return true;
+  }
+
+  getCheckpointDetail(folderPath, checkpointId) {
+    if (!folderPath || !checkpointId) return null;
+    const comp = this._getCompactorFor(folderPath);
+    return comp.getCheckpointContent(checkpointId, folderPath);
+  }
+
+  deleteCheckpoint(id, folderPath, checkpointId) {
+    const inst = this.instances.get(id);
+    if (!inst) return false;
+    const comp = this._getCompactorFor(folderPath || inst.config.projectDir);
+    const ok = comp.deleteCheckpoint(checkpointId, folderPath || inst.config.projectDir);
+    if (ok) {
+      for (const conv of inst.conversations.values()) {
+        if (conv.latestCheckpointId === checkpointId) {
+          conv.latestCheckpointId = '';
+          conv.latestShortId = '';
+        }
+      }
+      this._saveConversationsForInstance(inst);
+      this._emitState(id);
+    }
+    return ok;
+  }
+
+  resetContextMeter(id) {
+    const inst = this.instances.get(id);
+    if (!inst) return false;
+    inst.contextUsage = {
+      ...inst.contextUsage,
+      tokens: 0,
+      ratio: 0,
+      calls: 0
+    };
+    try { inst.serverProcess?.send({ type: 'reset-context-meter' }); } catch (e) {}
+    this._emitState(id);
+    return true;
+  }
+
+  pinConversation(id, conversationId) {
+    const inst = this.instances.get(id);
+    if (!inst) return null;
+    const nextPin = conversationId && inst.conversations.has(conversationId) ? String(conversationId) : '';
+    inst.config.pinnedConversationId = nextPin;
+    this._savePersistedInstances();
+    try {
+      inst.serverProcess?.send({ type: 'set-pinned-conversation', conversationId: nextPin });
+    } catch (e) {}
+    this._emitState(id);
+    return nextPin;
+  }
+
+  removeAllowedCommand(id, prefix) {
+    const inst = this.instances.get(id);
+    if (!inst) return false;
+    inst.config.allowedCommands = (inst.config.allowedCommands || []).filter((c) => c !== prefix);
+    this._savePersistedInstances();
+    try {
+      inst.serverProcess?.send({ type: 'update-allowed-commands', commands: inst.config.allowedCommands });
+    } catch (e) {}
+    this._emitState(id);
+    return true;
+  }
+
+  getStepDiff(conversationId, stepId, instId = '') {
+    const snap = loadStepSnapshot(this.bridgeHomeDir, conversationId, stepId);
+    if (snap && snap.diff) return snap;
+
+    // Fallback for edits recorded before disk snapshots existed: inspect step metadata + git diff / current file
+    const searchInsts = instId && this.instances.has(instId)
+      ? [this.instances.get(instId)]
+      : Array.from(this.instances.values());
+    for (const inst of searchInsts) {
+      const conv = inst.conversations.get(conversationId);
+      if (!conv) continue;
+      const step = Array.isArray(conv.steps) ? conv.steps.find((s) => s.id === stepId) : null;
+      if (!step) continue;
+      const relPath = step.relPath || step.path;
+      const baseDir = conv.folder || inst.config.projectDir;
+      if (!relPath || !baseDir) break;
+      const absPath = step.absPath || path.resolve(baseDir, relPath);
+
+      try {
+        const gitOut = execFileSync('git', ['diff', 'HEAD', '--', relPath], {
+          cwd: baseDir,
+          timeout: 2500,
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore']
+        });
+        if (gitOut && gitOut.trim()) {
+          return { ...(snap || {}), stepId, relPath, diff: gitOut, source: 'git' };
+        }
+      } catch (e) {}
+
+      try {
+        if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
+          const cur = fs.readFileSync(absPath, 'utf8');
+          const fallbackDiff = buildUnifiedDiff('', cur, relPath);
+          return { ...(snap || {}), stepId, relPath, diff: fallbackDiff, source: 'file' };
+        }
+      } catch (e) {}
+    }
+    return snap || { stepId, diff: '' };
+  }
+
+  revertSingleStep(id, conversationId, stepId) {
+    const inst = this.instances.get(id);
+    if (!inst) return Promise.resolve({ ok: false, error: 'Instance not found.' });
+    if (inst.serverProcess && inst.serverStatus === 'online') {
+      const requestId = this.nextRevertReqId++;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.pendingReverts.delete(requestId);
+          resolve({ ok: false, error: 'Step revert timed out.' });
+        }, 10000);
+        this.pendingReverts.set(requestId, (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        });
+        try {
+          inst.serverProcess.send({ type: 'revert-step-request', conversationId, stepId, requestId });
+        } catch (e) {
+          clearTimeout(timer);
+          this.pendingReverts.delete(requestId);
+          resolve({ ok: false, error: e.message });
+        }
+      });
+    }
+    // Offline fallback using persistent disk snapshot
+    const conv = inst.conversations.get(conversationId);
+    const step = conv && conv.steps.find((s) => s.id === stepId);
+    if (!step) return Promise.resolve({ ok: false, error: 'Step not found.' });
+    const snap = loadStepSnapshot(this.bridgeHomeDir, conversationId, stepId);
+    if (!snap || !snap.absPath) return Promise.resolve({ ok: false, error: 'Disk snapshot not available for this step.' });
+    try {
+      if (snap.op === 'create' && !snap.existedBefore) {
+        if (fs.existsSync(snap.absPath)) fs.unlinkSync(snap.absPath);
+      } else if (snap.beforeContent !== null) {
+        fs.mkdirSync(path.dirname(snap.absPath), { recursive: true });
+        fs.writeFileSync(snap.absPath, snap.beforeContent, 'utf8');
+      } else {
+        return Promise.resolve({ ok: false, error: 'Snapshot content exceeded disk limit.' });
+      }
+      step.reverted = true;
+      conv.updatedAt = Date.now();
+      this._saveConversationsForInstance(inst);
+      this._emitState(id);
+      return Promise.resolve({ ok: true, conversationId, revertedCount: 1, steps: conv.steps });
+    } catch (e) {
+      return Promise.resolve({ ok: false, error: e.message });
+    }
+  }
+
+  bulkArchiveConversations(id, convIds = []) {
+    let count = 0;
+    for (const cid of Array.isArray(convIds) ? convIds : []) {
+      if (this.archiveConversation(id, cid)) count++;
+    }
+    return { archived: count };
+  }
+
+  bulkDeleteConversations(id, convIds = [], checkpointRefs = []) {
+    let deletedConvs = 0;
+    let deletedCps = 0;
+    for (const cid of Array.isArray(convIds) ? convIds : []) {
+      if (this.deleteConversation(id, cid)) deletedConvs++;
+    }
+    for (const ref of Array.isArray(checkpointRefs) ? checkpointRefs : []) {
+      if (ref && ref.checkpointId && this.deleteCheckpoint(id, ref.folderPath, ref.checkpointId)) deletedCps++;
+    }
+    return { deletedConvs, deletedCps };
+  }
+
+  bulkRestoreArchived(archiveIds = [], targetInstanceId, { addFolder = true } = {}) {
+    let restored = 0;
+    for (const aid of Array.isArray(archiveIds) ? archiveIds : []) {
+      try {
+        this.restoreArchivedConversation(aid, targetInstanceId, { addFolder });
+        restored++;
+      } catch (e) {}
+    }
+    return { restored };
+  }
+
+  bulkDeleteArchived(archiveIds = []) {
+    let deleted = 0;
+    for (const aid of Array.isArray(archiveIds) ? archiveIds : []) {
+      if (this.deleteArchivedConversation(aid)) deleted++;
+    }
+    return { deleted };
+  }
+
+  getWorkspaceIntel(folderOrFolders) {
+    const list = Array.isArray(folderOrFolders)
+      ? folderOrFolders.filter((f) => typeof f === 'string' && f.trim()).map((f) => path.resolve(f))
+      : (folderOrFolders ? [path.resolve(String(folderOrFolders))] : []);
+    const primary = list[0] || '';
+    return {
+      folder: list.length > 1 ? 'all' : primary,
+      folders: list,
+      git: primary ? getFolderGitStatus(primary) : { isRepo: false, branch: '', dirtyCount: 0 },
+      rules: discoverProjectRules(list),
+      skills: discoverSkills(list, this.settings.extraSkillDirs || [])
+    };
+  }
+
+  saveRuleFile(folderPath, fileName, content) {
+    return saveProjectRuleFile(folderPath, fileName, content);
+  }
+
+  readSkillDetail(folderOrFolders, skillId) {
+    return readSkillContent(skillId, folderOrFolders, this.settings.extraSkillDirs || []);
+  }
+
+  _pushInstructionsToServer(inst) {
+    try {
+      inst.serverProcess?.send({
+        type: 'update-instructions',
+        appInstructions: this.settings.appSystemInstructions || '',
+        instanceInstructions: inst.config.customInstructions || []
+      });
+    } catch (e) {}
+  }
+
+  saveInstanceInstruction(id, item = {}) {
+    const inst = this.instances.get(id);
+    if (!inst) throw new Error('Instance not found');
+    if (!Array.isArray(inst.config.customInstructions)) inst.config.customInstructions = [];
+    const cleanContent = String(item.content || '').trim();
+    if (!cleanContent) throw new Error('Instruction content cannot be empty.');
+    const cleanTitle = String(item.title || '').trim().slice(0, 120) || 'Custom Instruction';
+    const rawTarget = String(item.targetFolder || 'all').trim();
+    const targetFolder = !rawTarget || rawTarget === 'all' ? 'all' : path.resolve(rawTarget);
+    const enabled = item.enabled !== false;
+    const now = Date.now();
+
+    let saved;
+    if (item.id) {
+      const existing = inst.config.customInstructions.find((x) => x.id === item.id);
+      if (existing) {
+        existing.title = cleanTitle;
+        existing.targetFolder = targetFolder;
+        existing.enabled = enabled;
+        existing.content = cleanContent.slice(0, 16000);
+        existing.updatedAt = now;
+        saved = existing;
+      }
+    }
+    if (!saved) {
+      saved = {
+        id: `inst-sys-${crypto.randomBytes(3).toString('hex')}`,
+        title: cleanTitle,
+        targetFolder,
+        enabled,
+        content: cleanContent.slice(0, 16000),
+        updatedAt: now
+      };
+      inst.config.customInstructions.unshift(saved);
+    }
+    this._savePersistedInstances();
+    this._pushInstructionsToServer(inst);
+    this._emitState(id);
+    return saved;
+  }
+
+  toggleInstanceInstruction(id, instructionId, enabled) {
+    const inst = this.instances.get(id);
+    if (!inst || !Array.isArray(inst.config.customInstructions)) return false;
+    const target = inst.config.customInstructions.find((x) => x.id === instructionId);
+    if (!target) return false;
+    target.enabled = Boolean(enabled);
+    target.updatedAt = Date.now();
+    this._savePersistedInstances();
+    this._pushInstructionsToServer(inst);
+    this._emitState(id);
+    return true;
+  }
+
+  deleteInstanceInstruction(id, instructionId) {
+    const inst = this.instances.get(id);
+    if (!inst || !Array.isArray(inst.config.customInstructions)) return false;
+    const before = inst.config.customInstructions.length;
+    inst.config.customInstructions = inst.config.customInstructions.filter((x) => x.id !== instructionId);
+    if (inst.config.customInstructions.length === before) return false;
+    this._savePersistedInstances();
+    this._pushInstructionsToServer(inst);
+    this._emitState(id);
+    return true;
+  }
+
+  bulkSetIntelEnabled(id, { instructionIds = [], rulePaths = [], skillIds = [], enabled = true } = {}) {
+    const inst = id ? this.instances.get(id) : null;
+    let updated = 0;
+    if (inst && Array.isArray(inst.config.customInstructions) && Array.isArray(instructionIds) && instructionIds.length) {
+      const idSet = new Set(instructionIds);
+      for (const item of inst.config.customInstructions) {
+        if (idSet.has(item.id)) {
+          item.enabled = Boolean(enabled);
+          item.updatedAt = Date.now();
+          updated++;
+        }
+      }
+      if (updated > 0) {
+        this._savePersistedInstances();
+        this._pushInstructionsToServer(inst);
+        this._emitState(id);
+      }
+    }
+
+    const disabledRulesSet = new Set((this.settings.disabledRules || []).map((s) => s.toLowerCase()));
+    const disabledSkillsSet = new Set((this.settings.disabledSkills || []).map((s) => s.toLowerCase()));
+    let settingsChanged = false;
+
+    for (const rp of Array.isArray(rulePaths) ? rulePaths : []) {
+      const key = String(rp || '').trim().toLowerCase();
+      if (!key) continue;
+      if (enabled) {
+        if (disabledRulesSet.delete(key)) { settingsChanged = true; updated++; }
+      } else {
+        if (!disabledRulesSet.has(key)) { disabledRulesSet.add(key); settingsChanged = true; updated++; }
+      }
+    }
+    for (const sid of Array.isArray(skillIds) ? skillIds : []) {
+      const key = String(sid || '').trim().toLowerCase();
+      if (!key) continue;
+      if (enabled) {
+        if (disabledSkillsSet.delete(key)) { settingsChanged = true; updated++; }
+      } else {
+        if (!disabledSkillsSet.has(key)) { disabledSkillsSet.add(key); settingsChanged = true; updated++; }
+      }
+    }
+    if (settingsChanged) {
+      this.updateSettings({
+        disabledRules: Array.from(disabledRulesSet),
+        disabledSkills: Array.from(disabledSkillsSet)
+      });
+    }
+    return { updated, settings: this.getSettings() };
+  }
+
+  bulkDeleteInstructions(id, instructionIds = []) {
+    const inst = this.instances.get(id);
+    if (!inst || !Array.isArray(inst.config.customInstructions)) return { deleted: 0 };
+    const idSet = new Set(Array.isArray(instructionIds) ? instructionIds : []);
+    const before = inst.config.customInstructions.length;
+    inst.config.customInstructions = inst.config.customInstructions.filter((x) => !idSet.has(x.id));
+    const deleted = before - inst.config.customInstructions.length;
+    if (deleted > 0) {
+      this._savePersistedInstances();
+      this._pushInstructionsToServer(inst);
+      this._emitState(id);
+    }
+    return { deleted };
+  }
+
   deleteConversation(id, conversationId) {
     const inst = this.instances.get(id);
     if (!inst) return false;
     const deleted = inst.conversations.delete(conversationId);
-    if (deleted) this._emitState(id);
+    if (deleted) {
+      if (inst.config.pinnedConversationId === conversationId) {
+        inst.config.pinnedConversationId = '';
+        this._savePersistedInstances();
+      }
+      deleteConversationSnapshots(this.bridgeHomeDir, conversationId);
+      this._saveConversationsForInstance(inst);
+      this._emitState(id);
+    }
     return deleted;
   }
 

@@ -258,7 +258,7 @@ test('Docker sandbox integration (real Compose configuration)', { timeout: 54000
       protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'docker-integration', version: '1.0' }
     });
     assert.equal(initialized.protocolVersion, '2024-11-05');
-    assert.equal(initialized.serverInfo.name, 'Bridge');
+    assert.equal(initialized.serverInfo.name, 'VizBridge');
     assert.ok(initialized.capabilities.tools);
   });
 

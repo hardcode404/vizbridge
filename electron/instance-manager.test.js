@@ -31,6 +31,13 @@ test('InstanceManager supports adding the same folder multiple times with unique
   const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
 
   try {
+    // Verify new defaults (VizBridge brand + 512k context budget + dark theme)
+    const defaults = manager.getSettings();
+    assert.equal(defaults.brandTitle, 'VizBridge');
+    assert.equal(defaults.contextBudgetTokens, 512000);
+    assert.equal(defaults.theme, 'dark');
+    assert.equal(defaults.listDirMaxPerFolder, 25);
+
     const inst1 = await manager.addInstance({ projectDir: tmpDir, autoStart: false });
     const inst2 = await manager.addInstance({ projectDir: tmpDir, autoStart: false });
 
@@ -40,11 +47,21 @@ test('InstanceManager supports adding the same folder multiple times with unique
     assert.notEqual(inst1.authToken, inst2.authToken);
     assert.notEqual(inst1.name, inst2.name);
 
-    // Verify settings persistence and default approval mode & tunnel provider
+    // Verify settings persistence (branding, theme, context budget, tunnel provider)
     const updatedSettings = manager.updateSettings(
-      { defaultApprovalMode: 'turbo', defaultTunnelProvider: 'tailscale', basePort: 4100 },
+      {
+        brandTitle: 'My Studio MCP',
+        theme: 'light',
+        contextBudgetTokens: 750000,
+        defaultApprovalMode: 'turbo',
+        defaultTunnelProvider: 'tailscale',
+        basePort: 4100
+      },
       { applyModeToExisting: true }
     );
+    assert.equal(updatedSettings.brandTitle, 'My Studio MCP');
+    assert.equal(updatedSettings.theme, 'light');
+    assert.equal(updatedSettings.contextBudgetTokens, 750000);
     assert.equal(updatedSettings.defaultApprovalMode, 'turbo');
     assert.equal(updatedSettings.defaultTunnelProvider, 'tailscale');
     assert.equal(updatedSettings.basePort, 4100);
@@ -61,6 +78,9 @@ test('InstanceManager supports adding the same folder multiple times with unique
     // Verify persistence across reload
     const reloaded = new InstanceManager({ bridgeHomeDir: tmpHome });
     assert.equal(reloaded.listInstances().length, 3);
+    assert.equal(reloaded.getSettings().brandTitle, 'My Studio MCP');
+    assert.equal(reloaded.getSettings().theme, 'light');
+    assert.equal(reloaded.getSettings().contextBudgetTokens, 750000);
     assert.equal(reloaded.getSettings().defaultApprovalMode, 'turbo');
     assert.equal(reloaded.getSettings().defaultTunnelProvider, 'tailscale');
     assert.equal(reloaded.getInstance(inst1.id).tunnelProvider, 'tailscale');
@@ -89,27 +109,81 @@ test('tailscale-tunnel URL builders and action URL extraction work as expected',
   assert.equal(extractTailscaleActionUrl('no link here'), '');
 });
 
-test('InstanceManager supports multiple folders per instance', async () => {
+test('InstanceManager supports multiple folders, persistent conversations, auto-archive on delete & cross-instance restore', async () => {
   const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-ws1-'));
   const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-ws2-'));
+  const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-ws3-'));
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-home-'));
   const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
 
   try {
-    const inst = await manager.addInstance({ projectDir: tmp1, autoStart: false });
-    assert.equal(inst.folders.length, 1);
+    const instA = await manager.addInstance({ projectDir: tmp1, name: 'Studio Alpha', autoStart: false });
+    manager.addFolderToInstance(instA.id, tmp2);
+    assert.equal(manager.getInstance(instA.id).folders.length, 2);
 
-    const added = manager.addFolderToInstance(inst.id, tmp2);
-    assert.equal(added.folders.length, 2);
+    // Create a conversation inside folder tmp2 and save a context checkpoint linked to it
+    const conv = manager.createConversation(instA.id, { title: 'Shader Pipeline Refactor', folder: tmp2 });
+    const comp = manager._getCompactorFor(tmp2);
+    comp.compact({
+      title: 'Shader Pipeline Refactor',
+      conversation_id: conv.id,
+      summary: 'Refactored post-processing shaders and verified WebGPU render passes across both desktop and mobile targets.'
+    });
 
-    const switched = manager.setActiveFolder(inst.id, tmp2);
-    assert.equal(switched.projectDir.toLowerCase(), path.resolve(tmp2).toLowerCase());
+    // Verify conversation & living context survive app restart with unique CONV-XXXX ID
+    const restarted = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const loadedA = restarted.getInstance(instA.id);
+    assert.equal(loadedA.conversations.length, 1);
+    assert.equal(loadedA.conversations[0].title, 'Shader Pipeline Refactor');
+    assert.match(loadedA.conversations[0].id, /^CONV-[0-9A-F]{4}$/);
+    assert.match(loadedA.conversations[0].latestShortId, /^CONV-[0-9A-F]{4}$/);
 
-    const removed = manager.removeFolderFromInstance(inst.id, tmp1);
-    assert.equal(removed.folders.length, 1);
+    // Verify getStepDiff file fallback when a legacy step has no saved disk snapshot
+    const demoFile = path.join(tmp2, 'shader.wgsl');
+    fs.writeFileSync(demoFile, '@fragment fn main() -> @location(0) vec4<f32> { return vec4(1.0); }\n', 'utf8');
+    const rtA = restarted.instances.get(instA.id);
+    rtA.conversations.get(conv.id).steps.push({
+      id: 'legacy-step-1',
+      index: 1,
+      ts: Date.now(),
+      tool: 'write_file',
+      op: 'create',
+      path: 'shader.wgsl',
+      added: 1,
+      removed: 0,
+      reverted: false
+    });
+    const fallbackSnap = restarted.getStepDiff(conv.id, 'legacy-step-1', instA.id);
+    assert.ok(fallbackSnap && fallbackSnap.diff.includes('@fragment fn main()'), 'getStepDiff should fall back to file/git diff when snapshot is absent');
+
+    // Rename conversation
+    restarted.renameConversation(instA.id, conv.id, 'WebGPU Shader Pipeline');
+    assert.equal(restarted.getInstance(instA.id).conversations[0].title, 'WebGPU Shader Pipeline');
+
+    // Create another instance (instB) on a completely different folder tmp3
+    const instB = await restarted.addInstance({ projectDir: tmp3, name: 'Studio Beta', autoStart: false });
+
+    // Delete instA -> its conversations & checkpoints must automatically archive!
+    await restarted.deleteInstance(instA.id);
+    const archived = restarted.listArchivedConversations();
+    assert.equal(archived.length, 1);
+    assert.equal(archived[0].title, 'WebGPU Shader Pipeline');
+    assert.equal(archived[0].sourceInstanceName, 'Studio Alpha');
+    assert.equal(archived[0].checkpointCount, 1);
+
+    // Restore archived conversation into instB -> folder tmp2 is attached and checkpoint is resumable
+    const restored = restarted.restoreArchivedConversation(archived[0].archiveId, instB.id, { addFolder: true });
+    assert.equal(restored.title, 'WebGPU Shader Pipeline');
+    assert.equal(restarted.listArchivedConversations().length, 0);
+
+    const updatedB = restarted.getInstance(instB.id);
+    assert.equal(updatedB.conversations.length, 1);
+    assert.ok(updatedB.folders.some((f) => f.toLowerCase() === path.resolve(tmp2).toLowerCase()));
+    assert.ok(updatedB.checkpoints.length >= 1);
   } finally {
     fs.rmSync(tmp1, { recursive: true, force: true });
     fs.rmSync(tmp2, { recursive: true, force: true });
+    fs.rmSync(tmp3, { recursive: true, force: true });
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

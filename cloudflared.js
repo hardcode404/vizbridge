@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
 const { execFileSync } = require('node:child_process');
+const { getVizBridgeHomeDir } = require('./secure-folder-mcp/home-dir');
 
 const RELEASE_DOWNLOAD_BASE = 'https://github.com/cloudflare/cloudflared/releases/latest/download';
 const MAX_REDIRECTS = 10;
@@ -279,7 +280,7 @@ async function installCloudflaredBinary({
 
 async function ensureCloudflaredBinary({
   scriptDir = __dirname,
-  cacheDir = path.join(os.homedir(), '.bridge', 'bin'),
+  cacheDir = path.join(getVizBridgeHomeDir(), 'bin'),
   onStatus,
   install = installCloudflaredBinary
 } = {}) {

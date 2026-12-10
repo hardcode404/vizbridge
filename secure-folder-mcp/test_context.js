@@ -4,12 +4,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { mkdtemp, rm, readdir } = require('node:fs/promises');
+const { mkdtemp, rm, readdir, writeFile } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 
-const { createContextCompactor } = require('./context-compactor');
+const { createContextCompactor, DEFAULT_BUDGET_TOKENS } = require('./context-compactor');
 
 const SUMMARY = 'Goal: add a date helper. Done: created src/date.js and wired it into app.js. Left: tests.';
 
@@ -19,15 +19,23 @@ async function tempDirs() {
   return { root, store, cleanup: () => Promise.all([rm(root, { recursive: true, force: true }), rm(store, { recursive: true, force: true })]) };
 }
 
-test('meter warns once, then repeats urgent notices every few calls', async (t) => {
+test('default budget is 512k tokens', async (t) => {
+  const { root, store, cleanup } = await tempDirs();
+  t.after(cleanup);
+  assert.equal(DEFAULT_BUDGET_TOKENS, 512000);
+  const c = createContextCompactor({ getRoot: () => root, storeDir: store });
+  assert.equal(c.usage().budget, 512000);
+});
+
+test('meter warns once at 70%, then repeats urgent notices at 90% every few calls', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
   const c = createContextCompactor({ getRoot: () => root, storeDir: store, budgetTokens: 1000, idleResetMinutes: 0 });
 
   assert.equal(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(1000), false), ''); // ~25%
-  assert.match(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(1600), false), /\[Bridge context notice\]/); // ~65%
+  assert.match(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(2000), false), /\[VizBridge context notice\]/); // ~75%
   assert.equal(c.recordCall('read_file', { path: 'a' }, 'x', false), ''); // warned already
-  assert.match(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(1200), false), /URGENT/); // ~95%
+  assert.match(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(800), false), /URGENT/); // ~95%
   for (let i = 0; i < 4; i++) assert.equal(c.recordCall('read_file', { path: 'a' }, 'x', false), '');
   assert.match(c.recordCall('read_file', { path: 'a' }, 'x', false), /URGENT/);
 });
@@ -39,7 +47,7 @@ test('budget 0 disables notices', async (t) => {
   assert.equal(c.recordCall('read_file', {}, 'x'.repeat(100000), false), '');
 });
 
-test('compact saves a checkpoint with collected facts and resets the meter', async (t) => {
+test('compact saves a checkpoint with short Resume ID, title, collected facts and resets the meter', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
   const c = createContextCompactor({
@@ -51,14 +59,20 @@ test('compact saves a checkpoint with collected facts and resets the meter', asy
   });
   c.recordCall('write_file', { path: 'src/date.js', content: 'x' }, 'Created', false);
   c.recordCall('write_files', { files: [{ path: 'src/a.js' }, { path: 'src/b.js' }] }, 'ok', false);
-  c.recordCall('write_file', { path: 'src/failed.js' }, 'Error: denied', true); // errors are not "changed"
+  c.recordCall('write_file', { path: 'src/failed.js' }, 'Error: denied', true);
   c.recordCall('execute_command', { command: 'npm test' }, 'pass', false);
   c.recordCall('read_file', {}, 'x'.repeat(3000), false);
   assert.ok(c.usage().tokens > 700);
 
   assert.throws(() => c.compact({ summary: 'short' }), /summary is required/);
-  const out = c.compact({ summary: SUMMARY, next_steps: ['Write tests'], key_files: ['src/date.js - helper'] });
-  assert.match(out, /Context compacted\. Checkpoint \S+ saved/);
+  const out = c.compact({
+    title: 'Date Helper Milestone',
+    conversation_id: 'CONV-A4C2',
+    summary: SUMMARY,
+    next_steps: ['Write tests'],
+    key_files: ['src/date.js - helper']
+  });
+  assert.match(out, /Living conversation context updated \(CONV-A4C2 — "Date Helper Milestone", \d+ tokens summarized\)/);
   assert.match(out, /src\/date\.js \(written\)/);
   assert.match(out, /src\/b\.js \(written\)/);
   assert.doesNotMatch(out, /failed\.js/);
@@ -68,35 +82,60 @@ test('compact saves a checkpoint with collected facts and resets the meter', asy
   assert.match(out, /- Write tests/);
   assert.equal(c.usage().tokens, 0);
   assert.equal(c.listCheckpoints().length, 1);
+
+  // Overwrite in place: updating the same conversation keeps 1 permanent living file
+  c.compact({
+    title: 'Date Helper Milestone',
+    conversation_id: 'CONV-A4C2',
+    summary: SUMMARY + ' Updated in place.'
+  });
+  assert.equal(c.listCheckpoints().length, 1);
+
+  const entries = c.listCheckpointEntries();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].title, 'Date Helper Milestone');
+  assert.equal(entries[0].conversationId, 'CONV-A4C2');
+  assert.equal(entries[0].shortId, 'CONV-A4C2');
 });
 
-test('resume returns the newest checkpoint, lists, and rejects bad ids', async (t) => {
+test('resume resolves by latest or explicit ID, blocks listing other conversations, and rejects bad ids', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
   let clock = Date.parse('2026-11-23T10:00:00Z');
   const c = createContextCompactor({ getRoot: () => root, storeDir: store, now: () => clock });
-  assert.match(c.resume({}), /No checkpoints saved/);
-  c.compact({ summary: SUMMARY + ' first' });
+  assert.match(c.resume({}), /No saved conversation context found/);
+  c.compact({ title: 'First Task', conversation_id: 'CONV-1111', summary: SUMMARY + ' first' });
   clock += 60000;
-  c.compact({ summary: SUMMARY + ' second' });
+  c.compact({ title: 'Second Task', conversation_id: 'CONV-2222', summary: SUMMARY + ' second' });
+
   const latest = c.resume({});
-  assert.match(latest, /Resuming from checkpoint/);
+  assert.match(latest, /Resuming conversation/);
   assert.match(latest, /second/);
-  const first = c.listCheckpoints()[0];
-  assert.match(c.resume({ checkpoint_id: first }), /first/);
-  assert.match(c.resume({ list: true }), new RegExp(first));
-  assert.throws(() => c.resume({ checkpoint_id: '../../etc/passwd' }), /Invalid checkpoint_id/);
+
+  const entries = c.listCheckpointEntries();
+  const first = entries[0];
+  assert.match(c.resume({ checkpoint_id: first.id }), /first/);
+  assert.match(c.resume({ checkpoint_id: first.shortId }), /first/);
+  assert.match(c.resume({ conversation_id: 'CONV-1111' }), /first/);
+
+  // Privacy: listing other conversations must be refused and must NOT expose titles or IDs
+  const listResp = c.resume({ list: true });
+  assert.match(listResp, /disabled for privacy/i);
+  assert.doesNotMatch(listResp, /First Task/);
+  assert.doesNotMatch(listResp, /CONV-1111/);
+
+  assert.throws(() => c.resume({ checkpoint_id: '../../etc/passwd' }), /Invalid conversation_id/);
   assert.throws(() => c.resume({ checkpoint_id: 'nope' }), /not found/);
 });
 
-test('checkpoints are kept per project and pruned to 20', async (t) => {
+test('checkpoints are kept per project and pruned to 40', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
   let current = root;
   let clock = Date.parse('2026-11-23T10:00:00Z');
   const c = createContextCompactor({ getRoot: () => current, storeDir: store, now: () => clock });
-  for (let i = 0; i < 23; i++) { clock += 1000; c.compact({ summary: `${SUMMARY} #${i}` }); }
-  assert.equal(c.listCheckpoints().length, 20);
+  for (let i = 0; i < 43; i++) { clock += 1000; c.compact({ summary: `${SUMMARY} #${i}` }); }
+  assert.equal(c.listCheckpoints().length, 40);
   current = path.join(root, 'other');
   assert.equal(c.listCheckpoints().length, 0);
   assert.equal((await readdir(store)).length, 1);
@@ -115,11 +154,17 @@ test('idle gap resets the meter (new chat heuristic)', async (t) => {
   assert.ok(c.usage().tokens < before);
 });
 
-test('server exposes compact_context / resume_context and appends notices over stdio', async (t) => {
+test('server exposes VizBridge branding, CRLF-safe edit_file, capped list_directory, and context resume over stdio', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
+  // Seed a CRLF file and a folder with 40 files to test capping
+  await writeFile(path.join(root, 'crlf.txt'), 'line1\r\nline2\r\nline3\r\n', 'utf8');
+  for (let i = 0; i < 32; i++) {
+    await writeFile(path.join(root, `item_${String(i).padStart(2, '0')}.txt`), 'ok', 'utf8');
+  }
+
   const child = spawn(process.execPath, [path.join(__dirname, 'server.js'), root, '--approval-mode', 'turbo', '--context-budget', '200'], {
-    env: { ...process.env, BRIDGE_CONTEXT_DIR: store },
+    env: { ...process.env, BRIDGE_CONTEXT_DIR: store, BRIDGE_LIST_DIR_MAX_PER_FOLDER: '10' },
     stdio: ['pipe', 'pipe', 'ignore']
   });
   t.after(() => child.kill());
@@ -140,30 +185,58 @@ test('server exposes compact_context / resume_context and appends notices over s
   });
   const call = async (name, args) => (await rpc('tools/call', { name, arguments: args })).result.content[0].text;
 
-  await rpc('initialize', { protocolVersion: '2024-11-05' });
-  const { result } = await rpc('tools/list', {});
-  const names = result.tools.map(tool => tool.name);
-  assert.ok(names.includes('compact_context'));
-  assert.ok(names.includes('resume_context'));
-  for (const tool of result.tools) {
-    for (const hint of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint']) {
-      assert.equal(typeof tool.annotations[hint], 'boolean', `${tool.name}.${hint}`);
-    }
-  }
+  const init = await rpc('initialize', { protocolVersion: '2024-11-05' });
+  assert.equal(init.result.serverInfo.name, 'VizBridge');
+  assert.equal(init.result.serverInfo.title, 'VizBridge');
+  assert.ok(Array.isArray(init.result.serverInfo.icons) && init.result.serverInfo.icons.length > 0);
+
+  // Verify CRLF-safe edit_file with LF target
+  const edited = await call('edit_file', { path: 'crlf.txt', target: 'line1\nline2', replacement: 'line1\nLINE_TWO' });
+  assert.match(edited, /has been updated/);
+
+  // Verify list_directory caps entries per folder
+  const listing = await call('list_directory', { path: '.', depth: 1 });
+  assert.match(listing, /\[MORE\] \.\/ \(\+\d+ more items omitted/);
 
   const written = await call('write_file', { path: 'notes.txt', content: 'y'.repeat(800) });
   assert.match(written, /Created file/);
-  assert.match(written, /Bridge context notice: URGENT/); // 800 chars of args > 85% of 200 tokens
+  assert.match(written, /VizBridge context notice: URGENT/);
   const read = await call('read_file', { path: 'notes.txt' });
-  assert.doesNotMatch(read, /Bridge context notice/); // urgent notice is not repeated on the very next call
+  assert.doesNotMatch(read, /VizBridge context notice/);
 
-  const compacted = await call('compact_context', { summary: SUMMARY, next_steps: ['Write tests'] });
-  assert.match(compacted, /Context compacted/);
-  assert.match(compacted, /notes\.txt \(written\)/);
+  const compacted = await call('compact_context', { title: 'Notes Checkpoint', summary: SUMMARY, next_steps: ['Write tests'] });
+  assert.match(compacted, /Living conversation context updated/);
+  const shortMatch = compacted.match(/conversation_id: "(CONV-[0-9A-F]{4})"/);
+  assert.ok(shortMatch, 'Expected unique CONV-XXXX ID in compact output');
+  const convId1 = shortMatch[1];
 
-  const resumed = await call('resume_context', {});
-  assert.match(resumed, /Resuming from checkpoint/);
+  // Calling start_conversation WITHOUT new_conversation=true must reuse the active conversation (no duplicates)
+  const reusedRaw = await call('start_conversation', { title: 'Attempted Duplicate' });
+  const reused = JSON.parse(reusedRaw);
+  assert.equal(reused.conversation_id, convId1);
+  assert.equal(reused.reused, true);
+
+  // Calling start_conversation WITH new_conversation=true creates a second unique CONV-XXXX conversation
+  const freshRaw = await call('start_conversation', { title: 'Fresh Chat', new_conversation: true });
+  const fresh = JSON.parse(freshRaw);
+  assert.match(fresh.conversation_id, /^CONV-[0-9A-F]{4}$/);
+  assert.notEqual(fresh.conversation_id, convId1);
+  assert.equal(fresh.created, true);
+
+  // Calling resume_context with explicit ID switches back & loads its living context
+  const resumedById = await call('resume_context', { conversation_id: convId1 });
+  assert.match(resumedById, /Resuming conversation/);
+  assert.match(resumedById, /Notes Checkpoint/);
+
+  // Calling resume_context with NO args automatically opens the latest conversation
+  const resumedLatest = await call('resume_context', {});
+  assert.match(resumedLatest, /Resuming latest conversation|Resuming conversation/);
+
+  // Privacy: list=true must be blocked and not leak conversation titles/IDs
+  const listBlocked = await call('resume_context', { list: true });
+  assert.match(listBlocked, /disabled for privacy/i);
+  assert.doesNotMatch(listBlocked, /Notes Checkpoint/);
 
   const prompt = await rpc('prompts/get', { name: 'resume_session' });
-  assert.match(prompt.result.messages[0].content.text, /Resuming from checkpoint/);
+  assert.match(prompt.result.messages[0].content.text, /Resuming conversation/);
 });

@@ -2,34 +2,128 @@
 
 const state = {
   instances: [],
+  archived: [],
+  settings: {
+    brandTitle: 'VizBridge',
+    brandIcon: '',
+    effectiveBrandIcon: '../images/vizbridge_logo.svg',
+    theme: 'dark',
+    uiScale: 100,
+    contextBudgetTokens: 512000,
+    contextWarnPct: 70,
+    contextUrgentPct: 90,
+    contextIdleResetMin: 60,
+    contextImageTokens: 1000,
+    listDirMaxPerFolder: 25,
+    extraSkillDirs: [],
+    disabledSkills: [],
+    disabledRules: [],
+    appSystemInstructions: '',
+    relaxedToolHints: false
+  },
+  viewMode: 'instance', // 'instance' | 'archive'
   selectedId: null,
-  activeTab: 'rollback',
-  logFilter: 'all',
+  activeTab: 'conversations', // 'conversations' | 'intel' | 'commands' | 'logs'
+  activeSegment: 'all', // 'all' | 'chats' | 'checkpoints'
+  folderFilter: 'all', // 'all' | absolute folder path (synced with active folder!)
+  convSearch: '',
+  archiveSearch: '',
+  dismissedEmptyNotice: false,
+  showLegacyHistory: false,
+  connExpanded: false,
+  endpointRevealed: false,
   showToken: false,
+  leftCollapsed: false,
+  rightCollapsed: false,
+  leftWidth: (() => {
+    try { const n = Number(localStorage.getItem('vizbridge_left_width')); return Number.isFinite(n) && n >= 210 && n <= 440 ? n : 252; } catch (e) { return 252; }
+  })(),
+  rightWidth: (() => {
+    try { const n = Number(localStorage.getItem('vizbridge_right_width')); return Number.isFinite(n) && n >= 300 && n <= 760 ? n : 390; } catch (e) { return 390; }
+  })(),
+  rightTab: 'md', // 'md' | 'changes' | 'plan'
+  rightPreview: null, // { kind: 'conv'|'checkpoint'|'rule'|'skill'|'archive', id, data, folder, markdown }
+  expandedDiffSteps: new Set(),
+  stepDiffCache: new Map(), // `${convId}:${stepId}` -> snapshot
+  convSelectMode: false,
+  intelSelectMode: false,
+  archiveSelectMode: false,
+  selectedConvs: new Set(),
+  selectedCheckpoints: new Map(), // cpId -> { checkpointId, folderPath }
+  selectedInstructions: new Set(),
+  selectedRules: new Set(),
+  selectedSkills: new Set(),
+  selectedArchived: new Set(),
+  intelCache: { folder: '', git: null, rules: [], skills: [] },
+  logFilter: 'all',
   pendingDeleteId: null,
-  pendingRevert: null,
   pendingHistoryAction: null,
+  convModalMode: null,
+  instInstrEditId: null,
   activeCmdLog: null,
+  pendingBrandIcon: '',
   regenNotifications: []
 };
 
 const el = (id) => document.getElementById(id);
 
-function showToast(msg) {
-  const toast = el('toast');
-  toast.textContent = msg;
-  toast.classList.remove('hidden');
-  clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => toast.classList.add('hidden'), 2600);
+function showToast(msg, type = 'success') {
+  const container = el('toastContainer');
+  if (!container) return;
+  const item = document.createElement('div');
+  item.className = 'toast-item';
+  item.innerHTML = `<span class="toast-dot ${type === 'error' ? 'error' : type === 'info' ? 'info' : ''}"></span><span>${escapeHtml(msg)}</span>`;
+  container.appendChild(item);
+  setTimeout(() => {
+    item.style.opacity = '0';
+    item.style.transition = 'opacity 180ms ease';
+    setTimeout(() => item.remove(), 200);
+  }, 2400);
 }
 
-async function copyMcpUrl(inst) {
-  if (!inst || !inst.mcpUrl) {
-    showToast('Tunnel URL not ready yet');
-    return;
-  }
-  await window.bridgeApi.copyText(inst.mcpUrl);
-  showToast(`Copied MCP URL for "${inst.name}"`);
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function folderLabel(p) {
+  if (!p) return 'Workspace';
+  const parts = String(p).split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || p;
+}
+
+function formatTime(ts) {
+  if (!ts) return '';
+  return new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function formatTokensShort(n) {
+  const num = Number(n) || 0;
+  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+  if (num >= 1000) return `${Math.round(num / 1000)}k`;
+  return String(num);
+}
+
+function maskMcpUrl(url) {
+  if (!url) return '';
+  return String(url).replace(/([?&]token=)[^&]+/i, '$1••••••••••••');
+}
+
+function approvalLabel(mode) {
+  if (mode === 'turbo') return 'Turbo · Auto-approve';
+  if (mode === 'auto') return 'Auto · Smart undo';
+  if (mode === 'review') return 'Review · Prompt all';
+  return 'Default · Safe';
+}
+
+function opLetter(op) {
+  if (op === 'create') return 'A';
+  if (op === 'delete') return 'D';
+  if (op === 'revert') return 'R';
+  return 'M';
 }
 
 function getSelectedInstance() {
@@ -43,148 +137,545 @@ function getCombinedDotClass(inst) {
   return 'connecting';
 }
 
-function formatTime(ts) {
-  if (!ts) return '';
-  return new Date(ts).toLocaleTimeString();
+function buildResumePrompt(idOrShortId, title) {
+  const brand = state.settings.brandTitle || 'VizBridge';
+  const label = title ? ` (${title})` : '';
+  return `@${brand} resume_context conversation_id="${idOrShortId}"${label}`;
 }
 
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function resolveThemeMode(theme) {
+  if (theme === 'light') return 'light';
+  if (theme === 'system') {
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  return 'dark';
 }
 
+function applyUiScale(scalePct) {
+  const clamped = Math.min(130, Math.max(85, Math.round(Number(scalePct) || 100)));
+  const factor = clamped / 100;
+  if (typeof window.bridgeApi?.setZoomFactor === 'function') {
+    try {
+      window.bridgeApi.setZoomFactor(factor);
+      document.documentElement.style.zoom = '';
+      return;
+    } catch (e) {}
+  }
+  document.documentElement.style.zoom = String(factor);
+}
+
+function applyBrandingAndTheme() {
+  const s = state.settings || {};
+  const title = s.brandTitle || 'VizBridge';
+  const iconSrc = s.brandIcon || s.effectiveBrandIcon || '../images/vizbridge_logo.svg';
+  const resolved = resolveThemeMode(s.theme || 'dark');
+
+  document.documentElement.setAttribute('data-theme', resolved);
+  document.title = `${title} — MCP Workspace Manager`;
+  applyUiScale(s.uiScale ?? 100);
+
+  if (el('brandTitleText')) el('brandTitleText').textContent = title;
+  if (el('brandLogoImg')) el('brandLogoImg').src = iconSrc;
+  if (el('emptyLogoImg')) el('emptyLogoImg').src = iconSrc;
+
+  if (el('themeIconSun') && el('themeIconMoon')) {
+    el('themeIconSun').classList.toggle('hidden', resolved !== 'dark');
+    el('themeIconMoon').classList.toggle('hidden', resolved === 'dark');
+  }
+}
+
+function syncSidebarLayout() {
+  const shell = el('appShell');
+  if (!shell) return;
+  shell.style.setProperty('--left-width', `${state.leftWidth}px`);
+  shell.style.setProperty('--right-width', `${state.rightWidth}px`);
+  shell.classList.toggle('left-collapsed', state.leftCollapsed);
+  shell.classList.toggle('right-collapsed', state.rightCollapsed);
+}
+
+function initSidebarResizers() {
+  const shell = el('appShell');
+  const leftHandle = el('leftResizer');
+  const rightHandle = el('rightResizer');
+
+  const attachDrag = (handle, side) => {
+    if (!handle) return;
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      shell.classList.add('resizing');
+      handle.classList.add('active');
+      const startX = e.clientX;
+      const startW = side === 'left' ? state.leftWidth : state.rightWidth;
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        const winW = window.innerWidth;
+        const otherW = side === 'left'
+          ? (state.rightCollapsed ? 0 : state.rightWidth)
+          : (state.leftCollapsed ? 0 : state.leftWidth);
+        if (side === 'left') {
+          const maxLeft = Math.min(440, Math.max(210, winW - otherW - 400));
+          state.leftWidth = Math.round(Math.min(maxLeft, Math.max(210, startW + dx)));
+        } else {
+          const maxRight = Math.min(Math.round(winW * 0.55), Math.max(300, winW - otherW - 400));
+          state.rightWidth = Math.round(Math.min(maxRight, Math.max(300, startW - dx)));
+        }
+        syncSidebarLayout();
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        shell.classList.remove('resizing');
+        handle.classList.remove('active');
+        try {
+          localStorage.setItem('vizbridge_left_width', String(state.leftWidth));
+          localStorage.setItem('vizbridge_right_width', String(state.rightWidth));
+        } catch (err) {}
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+
+    handle.addEventListener('dblclick', () => {
+      if (side === 'left') state.leftWidth = 252;
+      else state.rightWidth = 390;
+      syncSidebarLayout();
+      try {
+        localStorage.setItem('vizbridge_left_width', String(state.leftWidth));
+        localStorage.setItem('vizbridge_right_width', String(state.rightWidth));
+      } catch (err) {}
+      showToast(`Reset ${side} sidebar width`, 'info');
+    });
+  };
+
+  attachDrag(leftHandle, 'left');
+  attachDrag(rightHandle, 'right');
+}
+
+function toggleLeftSidebar(force) {
+  state.leftCollapsed = typeof force === 'boolean' ? force : !state.leftCollapsed;
+  syncSidebarLayout();
+}
+
+function toggleRightSidebar(force) {
+  state.rightCollapsed = typeof force === 'boolean' ? force : !state.rightCollapsed;
+  syncSidebarLayout();
+}
+
+function closeAllDropdowns() {
+  document.querySelectorAll('.dropdown-menu').forEach((m) => m.classList.add('hidden'));
+}
+
+async function copyMcpUrl(inst) {
+  if (!inst || !inst.mcpUrl) {
+    showToast('Tunnel URL not ready yet', 'info');
+    return;
+  }
+  await window.bridgeApi.copyText(inst.mcpUrl);
+  showToast(`Copied MCP URL for "${inst.name}"`);
+}
+
+function countItemsForFolder(inst, folderPath) {
+  const lower = String(folderPath || '').toLowerCase();
+  const convs = (Array.isArray(inst.conversations) ? inst.conversations : []).filter((c) => !lower || (c.folder || '').toLowerCase() === lower);
+  return convs.length;
+}
+
+// Unified Folder Selection: syncs Sidebar tree, Attached Workspaces chips, active MCP root, and Workspace Intel!
+async function selectWorkspaceFolder(inst, folder) {
+  if (!inst) return;
+  if (folder === 'all') {
+    state.folderFilter = 'all';
+    clearConvSelections();
+    renderAll();
+    refreshIntelForCurrentFilter(inst);
+    return;
+  }
+  state.folderFilter = folder;
+  clearConvSelections();
+  if (inst.projectDir.toLowerCase() !== folder.toLowerCase()) {
+    await window.bridgeApi.setActiveFolder(inst.id, folder);
+    showToast(`Switched active workspace to "${folderLabel(folder)}"`);
+  } else {
+    renderAll();
+  }
+  refreshWorkspaceIntel(folder);
+}
+
+function getIntelTargetForCurrentFilter(inst) {
+  if (!inst) return '';
+  if (state.folderFilter === 'all') {
+    const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+    return folders;
+  }
+  return state.folderFilter || inst.projectDir;
+}
+
+async function refreshIntelForCurrentFilter(inst) {
+  if (!inst) return;
+  await refreshWorkspaceIntel(getIntelTargetForCurrentFilter(inst));
+}
+
+async function refreshWorkspaceIntel(folderOrFolders) {
+  if (!folderOrFolders || typeof window.bridgeApi.getWorkspaceIntel !== 'function') return;
+  try {
+    const intel = await window.bridgeApi.getWorkspaceIntel(folderOrFolders);
+    if (intel) {
+      state.intelCache = intel;
+      renderIntelTab();
+      const inst = getSelectedInstance();
+      if (inst && typeof folderOrFolders === 'string' && inst.projectDir.toLowerCase() === folderOrFolders.toLowerCase()) {
+        renderHeaderGitBadge(intel.git);
+      }
+    }
+  } catch (e) {}
+}
+
+function renderHeaderGitBadge(git) {
+  const badge = el('headerGitBadge');
+  if (!badge) return;
+  if (!git || !git.isRepo) {
+    badge.classList.add('hidden');
+    return;
+  }
+  badge.classList.remove('hidden');
+  badge.classList.toggle('dirty', git.dirtyCount > 0);
+  badge.textContent = git.dirtyCount > 0 ? `${git.branch} · ${git.dirtyCount} modified` : git.branch;
+}
+
+// ==========================================
+// LEFT SIDEBAR: INSTANCES -> FOLDERS TREE
+// ==========================================
 function renderSidebar() {
   el('instanceCount').textContent = String(state.instances.length);
+  el('archiveCountBadge').textContent = String(state.archived.length);
+  el('btnOpenArchive').classList.toggle('active', state.viewMode === 'archive');
+
   const list = el('instanceList');
   list.innerHTML = '';
 
   for (const inst of state.instances) {
-    const item = document.createElement('div');
-    item.className = `instance-item ${inst.id === state.selectedId ? 'active' : ''}`;
-    item.onclick = () => {
-      state.selectedId = inst.id;
-      state.showToken = false;
+    const isSelected = state.viewMode === 'instance' && inst.id === state.selectedId;
+    const dotClass = getCombinedDotClass(inst);
+    const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+    const totalCount = countItemsForFolder(inst, '');
+    const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
+
+    const card = document.createElement('div');
+    card.className = `tree-inst-card ${isSelected ? 'active' : ''}`;
+
+    const foldersHtml = isSelected ? `
+      <div class="tree-folders">
+        <div class="tree-folder-row ${state.folderFilter === 'all' ? 'active' : ''}">
+          <button class="tree-folder-btn" data-folder="all">
+            <span class="tree-folder-left">
+              <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
+              <span>All Folders</span>
+            </span>
+            <span class="tree-folder-count">${totalCount}</span>
+          </button>
+        </div>
+        ${folders.map((f) => {
+          const isActiveRoot = f.toLowerCase() === inst.projectDir.toLowerCase();
+          const isSelectedFilter = state.folderFilter.toLowerCase() === f.toLowerCase();
+          const fCount = countItemsForFolder(inst, f);
+          const git = inst.folderGit && inst.folderGit[f];
+          const gitTip = git && git.isRepo ? ` [${git.branch}${git.dirtyCount ? ` *${git.dirtyCount}` : ''}]` : '';
+          return `
+            <div class="tree-folder-row ${isSelectedFilter ? 'active' : ''}">
+              <button class="tree-folder-btn" data-folder="${escapeHtml(f)}" title="${escapeHtml(f + gitTip)}">
+                <span class="tree-folder-left">
+                  ${isActiveRoot ? '<span class="active-root-dot" title="Active MCP folder"></span>' : ''}
+                  <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                  <span>${escapeHtml(folderLabel(f))}</span>
+                </span>
+                <span class="tree-folder-count">${fCount}</span>
+              </button>
+              <button class="tree-open-btn" data-open="${escapeHtml(f)}" title="Open ${escapeHtml(folderLabel(f))} in Explorer">
+                <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </button>
+            </div>
+          `;
+        }).join('')}
+        <button class="tree-folder-add" title="Attach another folder to this instance">
+          <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"></path></svg>
+          <span>Attach Folder</span>
+        </button>
+      </div>
+    ` : '';
+
+    card.innerHTML = `
+      <div class="tree-inst-row">
+        <div class="tree-inst-left">
+          <span class="status-dot ${dotClass}"></span>
+          <span class="tree-inst-name" title="${escapeHtml(inst.name)}">${escapeHtml(inst.name)}</span>
+        </div>
+        <div class="tree-inst-right">
+          <span class="port-tag">:${inst.port}</span>
+          <button class="tree-more-btn" title="Instance Actions">
+            <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+          </button>
+        </div>
+        <div class="dropdown-menu hidden">
+          <button class="dropdown-item act-copy" ${inst.mcpUrl ? '' : 'disabled'}>Copy MCP URL</button>
+          <button class="dropdown-item act-open">Open Active Folder</button>
+          <button class="dropdown-item act-toggle">${isRunning ? 'Stop Instance' : 'Start Instance'}</button>
+          <div class="dropdown-sep"></div>
+          <button class="dropdown-item danger act-delete">Delete Instance…</button>
+        </div>
+      </div>
+      ${foldersHtml}
+    `;
+
+    const row = card.querySelector('.tree-inst-row');
+    const menu = card.querySelector('.dropdown-menu');
+
+    row.onclick = () => {
+      state.viewMode = 'instance';
+      if (state.selectedId !== inst.id) {
+        state.selectedId = inst.id;
+        state.folderFilter = inst.projectDir;
+        state.showToken = false;
+        state.endpointRevealed = false;
+        clearConvSelections();
+        refreshWorkspaceIntel(inst.projectDir);
+      }
+      closeAllDropdowns();
       renderAll();
     };
 
-    const dotClass = getCombinedDotClass(inst);
-    const urlText = inst.publicUrl || (inst.tunnelStatus === 'connecting' ? 'Connecting tunnel...' : 'Stopped');
-
-    item.innerHTML = `
-      <div class="inst-top">
-        <div class="inst-name-wrap">
-          <span class="status-dot ${dotClass}"></span>
-          <span class="inst-name">${escapeHtml(inst.name)}</span>
-        </div>
-        <span class="inst-port">:${inst.port}</span>
-      </div>
-      <div class="inst-path" title="${escapeHtml(inst.projectDir)}">${escapeHtml(inst.projectDir)}</div>
-      <div class="inst-actions">
-        <span class="inst-url-chip" title="${escapeHtml(inst.mcpUrl || urlText)}">${escapeHtml(urlText)}</span>
-        <div class="inst-btn-group">
-          <button class="btn btn-secondary btn-xs btn-copy-inst" ${inst.mcpUrl ? '' : 'disabled'} title="Copy MCP URL">Copy</button>
-          <button class="btn btn-danger-outline btn-xs btn-del-inst" title="Delete Instance">Del</button>
-        </div>
-      </div>
-    `;
-
-    item.querySelector('.btn-copy-inst').onclick = (e) => {
+    card.querySelector('.tree-more-btn').onclick = (e) => {
       e.stopPropagation();
-      copyMcpUrl(inst);
+      const wasHidden = menu.classList.contains('hidden');
+      closeAllDropdowns();
+      if (wasHidden) menu.classList.remove('hidden');
     };
-    item.querySelector('.btn-del-inst').onclick = (e) => {
-      e.stopPropagation();
-      openDeleteModal(inst);
+    menu.onclick = (e) => e.stopPropagation();
+    menu.querySelector('.act-copy').onclick = () => { closeAllDropdowns(); copyMcpUrl(inst); };
+    menu.querySelector('.act-open').onclick = () => { closeAllDropdowns(); window.bridgeApi.openFolder(inst.projectDir); };
+    menu.querySelector('.act-toggle').onclick = async () => {
+      closeAllDropdowns();
+      if (isRunning) await window.bridgeApi.stopInstance(inst.id);
+      else await window.bridgeApi.startInstance(inst.id);
     };
+    menu.querySelector('.act-delete').onclick = () => { closeAllDropdowns(); openDeleteModal(inst); };
 
-    list.appendChild(item);
+    card.querySelectorAll('.tree-folder-btn').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        selectWorkspaceFolder(inst, btn.dataset.folder);
+      };
+    });
+    card.querySelectorAll('.tree-open-btn').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        window.bridgeApi.openFolder(btn.dataset.open);
+      };
+    });
+    const addBtn = card.querySelector('.tree-folder-add');
+    if (addBtn) {
+      addBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await attachFolderToSelected();
+      };
+    }
+
+    list.appendChild(card);
   }
 }
 
-function setBadge(node, label, status) {
-  node.textContent = `${label}: ${status}`;
-  node.className = 'status-badge';
-  if (status === 'online') node.classList.add('online');
-  else if (status === 'starting' || status === 'connecting' || status === 'reconnecting' || status === 'restarting') {
-    node.classList.add('connecting');
-  } else if (status === 'error') {
-    node.classList.add('error');
-  }
-}
-
-function renderMainView() {
-  const inst = getSelectedInstance();
-  if (!inst) {
-    el('emptyState').classList.remove('hidden');
-    el('instanceView').classList.add('hidden');
-    return;
-  }
-
-  el('emptyState').classList.add('hidden');
-  el('instanceView').classList.remove('hidden');
-
+// ==========================================
+// HEADER & COLLAPSIBLE CONNECTION BAR
+// ==========================================
+function renderHeaderAndConnection(inst) {
   el('viewName').textContent = inst.name;
   el('viewPath').textContent = inst.projectDir;
-  renderWorkspaceChips(inst);
-  setBadge(el('serverBadge'), 'Server', inst.serverStatus);
-  setBadge(el('tunnelBadge'), 'Tunnel', inst.tunnelStatus);
 
+  const git = (inst.folderGit && inst.folderGit[inst.projectDir]) || (state.intelCache.folder.toLowerCase() === inst.projectDir.toLowerCase() ? state.intelCache.git : null);
+  renderHeaderGitBadge(git);
+
+  // Live Agent Activity indicator
+  const actPill = el('liveActivityPill');
+  const act = inst.liveActivity;
+  if (act && act.active && (Date.now() - (act.ts || 0) < 120000)) {
+    actPill.classList.remove('hidden');
+    el('liveActivityText').textContent = act.detail ? `${act.tool}: ${act.detail}` : `Running ${act.tool}…`;
+  } else {
+    actPill.classList.add('hidden');
+  }
+
+  // Status cluster
+  const cluster = el('statusCluster');
+  const dot = el('statusClusterDot');
+  const txt = el('statusClusterText');
   const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
+  const dotClass = getCombinedDotClass(inst);
+
+  cluster.className = `status-cluster ${dotClass}`;
+  dot.className = `status-dot ${dotClass}`;
+  if (inst.serverStatus === 'online' && inst.tunnelStatus === 'online') txt.textContent = 'Server Online · Tunnel Online';
+  else if (!isRunning) txt.textContent = 'Server Offline';
+  else txt.textContent = `Server: ${inst.serverStatus} · Tunnel: ${inst.tunnelStatus}`;
+
+  el('runBtnLabel').textContent = isRunning ? 'Stop' : 'Start';
+  el('runBtnIcon').innerHTML = isRunning
+    ? '<rect x="6" y="6" width="12" height="12" rx="2" fill="#f87171"></rect>'
+    : '<polygon points="6 4 20 12 6 20 6 4" fill="#10b981"></polygon>';
+
   const isTailscale = inst.tunnelProvider === 'tailscale';
-  el('btnToggleRun').textContent = isRunning ? 'Stop' : 'Start';
   el('btnRestartTunnel').disabled = !isRunning;
-  el('btnRestartTunnel').textContent = isTailscale ? 'Re-sync Tunnel' : 'New Tunnel Link';
-  el('btnRestartTunnel').title = isTailscale ? 'Re-sync Tailscale Funnel mapping' : 'Generate a fresh Cloudflare URL';
+  el('resyncBtnLabel').textContent = isTailscale ? 'Re-sync' : 'New Link';
   el('btnCopyHeader').disabled = !inst.mcpUrl;
+  el('btnCopySummaryUrl').disabled = !inst.mcpUrl;
   el('btnCopyUrlBox').disabled = !inst.mcpUrl;
 
-  el('mcpUrlInput').placeholder = isTailscale
-    ? 'Waiting for Tailscale Funnel URL...'
-    : 'Waiting for Cloudflare tunnel URL...';
-  el('mcpUrlInput').value = inst.mcpUrl || '';
+  // Context meter
+  const usage = inst.contextUsage || {};
+  const tokens = usage.tokens || 0;
+  const budget = usage.budget !== undefined ? usage.budget : (state.settings.contextBudgetTokens ?? 512000);
+  const warnRatio = usage.warnRatio ?? ((state.settings.contextWarnPct || 70) / 100);
+  const urgentRatio = usage.urgentRatio ?? ((state.settings.contextUrgentPct || 90) / 100);
+  const fill = el('contextMeterFill');
+  if (!budget) {
+    el('contextMeterText').textContent = `${formatTokensShort(tokens)} / Off`;
+    fill.style.width = '0%';
+    fill.className = 'context-fill';
+  } else {
+    const ratio = Math.min(1, tokens / budget);
+    el('contextMeterText').textContent = `${formatTokensShort(tokens)} / ${formatTokensShort(budget)}`;
+    fill.style.width = `${Math.max(tokens > 0 ? 4 : 0, Math.round(ratio * 100))}%`;
+    fill.className = 'context-fill';
+    if (ratio >= urgentRatio) fill.classList.add('urgent');
+    else if (ratio >= warnRatio) fill.classList.add('warn');
+  }
+
+  // Collapsed summary bar
+  el('summaryEndpointUrl').textContent = inst.mcpUrl ? maskMcpUrl(inst.mcpUrl) : (isTailscale ? 'Waiting for Tailscale Funnel URL…' : 'Waiting for Cloudflare tunnel URL…');
+  el('summaryPort').textContent = String(inst.port);
+  const apBadge = el('summaryApprovalBadge');
+  apBadge.className = `summary-badge approval mode-${inst.approvalMode}`;
+  el('summaryApprovalText').textContent = approvalLabel(inst.approvalMode);
+  el('summaryTunnelText').textContent = isTailscale ? 'Tailscale Funnel' : 'Cloudflare Tunnel';
+
+  // Expanded config panel
+  const connBar = document.querySelector('.conn-bar');
+  connBar.classList.toggle('open', state.connExpanded);
+  el('configureBtnLabel').textContent = state.connExpanded ? 'Hide Config' : 'Configure';
+
+  el('mcpUrlInput').value = inst.mcpUrl ? (state.endpointRevealed ? inst.mcpUrl : maskMcpUrl(inst.mcpUrl)) : '';
+  el('btnToggleEndpointMask').title = state.endpointRevealed ? 'Mask Token in URL' : 'Reveal Token in URL';
+  if (el('endpointEyeOpen') && el('endpointEyeOff')) {
+    el('endpointEyeOpen').classList.toggle('hidden', state.endpointRevealed);
+    el('endpointEyeOff').classList.toggle('hidden', !state.endpointRevealed);
+  }
   el('metaPort').textContent = String(inst.port);
   el('metaToken').textContent = state.showToken ? inst.authToken : '••••••••••••••••••••';
-  el('btnToggleToken').textContent = state.showToken ? 'Hide' : 'Show';
+  el('btnToggleToken').title = state.showToken ? 'Hide Auth Token' : 'Show Auth Token';
+  if (el('tokenEyeOpen') && el('tokenEyeOff')) {
+    el('tokenEyeOpen').classList.toggle('hidden', state.showToken);
+    el('tokenEyeOff').classList.toggle('hidden', !state.showToken);
+  }
   el('approvalModeSelect').value = inst.approvalMode;
   el('tunnelProviderSelect').value = isTailscale ? 'tailscale' : 'cloudflare';
 
-  renderApprovals(inst);
-  renderTunnelBanner(inst);
-  renderRollbackTab(inst);
-  renderLogsTab(inst);
-  renderCommandsTab(inst);
+  renderWorkspaceChips(inst);
+  renderAllowedCommands(inst);
+}
 
-  el('tabBadgeRollback').textContent = String((inst.conversations?.length || 0) || inst.liveFiles.length || inst.history.length || 0);
-  el('tabBadgeLogs').textContent = String(inst.logs.length);
-  el('tabBadgeCommands').textContent = String(inst.commands.length);
+function renderWorkspaceChips(inst) {
+  const wrap = el('workspaceChips');
+  wrap.innerHTML = '';
+  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+
+  for (const folder of folders) {
+    const isActive = folder.toLowerCase() === inst.projectDir.toLowerCase();
+    const chip = document.createElement('div');
+    chip.className = `ws-chip${isActive ? ' active' : ''}`;
+    chip.title = folder;
+    const label = folderLabel(folder);
+    chip.innerHTML = `
+      ${isActive ? '<span class="ws-chip-dot"></span>' : ''}
+      <span>${escapeHtml(label)}</span>
+      <button class="ws-chip-icon btn-chip-open" title="Open ${escapeHtml(label)} in Explorer">
+        <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+      </button>
+      ${folders.length > 1 ? '<button class="ws-chip-del" title="Detach folder">&times;</button>' : ''}
+    `;
+    chip.onclick = (e) => {
+      if (e.target.closest('.btn-chip-open') || e.target.classList.contains('ws-chip-del')) return;
+      selectWorkspaceFolder(inst, folder);
+    };
+    chip.querySelector('.btn-chip-open').onclick = (e) => {
+      e.stopPropagation();
+      window.bridgeApi.openFolder(folder);
+    };
+    const delBtn = chip.querySelector('.ws-chip-del');
+    if (delBtn) {
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await window.bridgeApi.removeFolderFromInstance(inst.id, folder);
+        if (state.folderFilter.toLowerCase() === folder.toLowerCase()) state.folderFilter = 'all';
+        showToast(`Detached "${label}"`, 'info');
+      };
+    }
+    wrap.appendChild(chip);
+  }
+}
+
+function renderAllowedCommands(inst) {
+  const row = el('allowedCommandsRow');
+  const wrap = el('allowedCommandsChips');
+  const cmds = Array.isArray(inst.allowedCommands) ? inst.allowedCommands : [];
+  if (!cmds.length) {
+    row.classList.add('hidden');
+    return;
+  }
+  row.classList.remove('hidden');
+  wrap.innerHTML = '';
+  for (const prefix of cmds) {
+    const chip = document.createElement('div');
+    chip.className = 'ws-chip';
+    chip.innerHTML = `<code>${escapeHtml(prefix)}</code><button class="ws-chip-del" title="Revoke always-allow">&times;</button>`;
+    chip.querySelector('.ws-chip-del').onclick = async () => {
+      await window.bridgeApi.removeAllowedCommand(inst.id, prefix);
+      showToast(`Removed "${prefix}" from always-allow list`, 'info');
+    };
+    wrap.appendChild(chip);
+  }
 }
 
 function renderApprovals(inst) {
   const banner = el('approvalBanner');
-  if (!inst.approvals || inst.approvals.length === 0) {
+  if (!inst.approvals || !inst.approvals.length) {
     banner.classList.add('hidden');
     banner.innerHTML = '';
     return;
   }
-
   const req = inst.approvals[0];
   banner.classList.remove('hidden');
   banner.innerHTML = `
-    <div>
+    <div style="min-width:0;">
       <strong>Approval Required (${inst.approvals.length}):</strong>
       <span>${escapeHtml(req.action)}</span> — <code>${escapeHtml(req.detail)}</code>
       ${req.reason ? `<div class="muted">${escapeHtml(req.reason)}</div>` : ''}
     </div>
-    <div style="display:flex; gap:8px; flex-shrink:0;">
+    <div class="inline-row" style="flex-wrap:wrap;">
       <button id="btnApproveReq" class="btn btn-primary btn-sm">Approve</button>
+      ${req.commandPrefix ? `<button id="btnAlwaysAllowReq" class="btn btn-secondary btn-sm">Always Allow <code>${escapeHtml(req.commandPrefix)}</code></button>` : ''}
       <button id="btnDenyReq" class="btn btn-danger btn-sm">Deny</button>
     </div>
   `;
-
   banner.querySelector('#btnApproveReq').onclick = () => window.bridgeApi.answerApproval(inst.id, req.id, true);
+  const alwaysBtn = banner.querySelector('#btnAlwaysAllowReq');
+  if (alwaysBtn) {
+    alwaysBtn.onclick = () => {
+      window.bridgeApi.answerApproval(inst.id, req.id, true, req.commandPrefix);
+      showToast(`Always allowing "${req.commandPrefix}" for this instance`);
+    };
+  }
   banner.querySelector('#btnDenyReq').onclick = () => window.bridgeApi.answerApproval(inst.id, req.id, false);
 }
 
@@ -195,7 +686,6 @@ function renderTunnelBanner(inst) {
     banner.innerHTML = '';
     return;
   }
-
   const isNotFound = /not found/i.test(inst.errorMessage || '');
   banner.classList.remove('hidden');
   banner.innerHTML = `
@@ -203,13 +693,12 @@ function renderTunnelBanner(inst) {
       <strong>Tunnel Issue:</strong>
       <span style="word-break: break-word;">${escapeHtml(inst.errorMessage || 'Tunnel failed to connect.')}</span>
     </div>
-    <div style="display:flex; gap:8px; flex-shrink:0;">
-      ${isNotFound ? `<button id="btnBannerBrowseTs" class="btn btn-primary btn-sm">Choose tailscale.exe…</button>` : ''}
-      ${inst.tunnelActionUrl ? `<button id="btnOpenTunnelAction" class="btn btn-primary btn-sm">Open Tailscale Enable Link</button>` : ''}
+    <div class="inline-row">
+      ${isNotFound ? '<button id="btnBannerBrowseTs" class="btn btn-primary btn-sm">Choose tailscale.exe…</button>' : ''}
+      ${inst.tunnelActionUrl ? '<button id="btnOpenTunnelAction" class="btn btn-primary btn-sm">Open Tailscale Enable Link</button>' : ''}
       <button id="btnRetryTunnelBanner" class="btn btn-secondary btn-sm">Retry</button>
     </div>
   `;
-
   if (isNotFound) {
     banner.querySelector('#btnBannerBrowseTs').onclick = async () => {
       const picked = await window.bridgeApi.pickTailscaleExe();
@@ -219,201 +708,955 @@ function renderTunnelBanner(inst) {
       window.bridgeApi.restartTunnel(inst.id);
     };
   }
-  if (inst.tunnelActionUrl) {
-    banner.querySelector('#btnOpenTunnelAction').onclick = () => {
-      window.bridgeApi.openExternal(inst.tunnelActionUrl);
-    };
-  }
-  banner.querySelector('#btnRetryTunnelBanner').onclick = () => {
-    window.bridgeApi.restartTunnel(inst.id);
-  };
+  if (inst.tunnelActionUrl) banner.querySelector('#btnOpenTunnelAction').onclick = () => window.bridgeApi.openExternal(inst.tunnelActionUrl);
+  banner.querySelector('#btnRetryTunnelBanner').onclick = () => window.bridgeApi.restartTunnel(inst.id);
 }
 
-function renderWorkspaceChips(inst) {
-  const wrap = el('workspaceChips');
-  wrap.innerHTML = '';
-  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
-  for (const folder of folders) {
-    const isActive = folder.toLowerCase() === inst.projectDir.toLowerCase();
-    const chip = document.createElement('div');
-    chip.className = `ws-chip${isActive ? ' active' : ''}`;
-    chip.title = folder;
-    const label = folder.split(/[\\/]/).filter(Boolean).pop() || folder;
-    chip.innerHTML = `
-      <span>${isActive ? '● ' : ''}${escapeHtml(label)}</span>
-      ${folders.length > 1 ? `<button class="ws-chip-del" title="Remove folder from instance">×</button>` : ''}
-    `;
-    chip.onclick = async (e) => {
-      if (e.target.classList.contains('ws-chip-del')) return;
-      if (!isActive) {
-        await window.bridgeApi.setActiveFolder(inst.id, folder);
-        showToast(`Active folder switched to "${label}"`);
-      }
-    };
-    const delBtn = chip.querySelector('.ws-chip-del');
-    if (delBtn) {
-      delBtn.onclick = async (e) => {
-        e.stopPropagation();
-        await window.bridgeApi.removeFolderFromInstance(inst.id, folder);
-        showToast(`Removed "${label}"`);
-      };
-    }
-    wrap.appendChild(chip);
+// ==========================================
+// MULTI-SELECT HELPERS
+// ==========================================
+function clearConvSelections(exitMode = false) {
+  state.selectedConvs.clear();
+  state.selectedCheckpoints.clear();
+  if (exitMode) state.convSelectMode = false;
+  syncConvBulkBar();
+}
+
+function syncConvBulkBar() {
+  const total = state.selectedConvs.size;
+  const bar = el('convBulkBar');
+  const modeBtn = el('btnSelectConvMode');
+  if (modeBtn) {
+    modeBtn.classList.toggle('select-active', state.convSelectMode);
+    modeBtn.textContent = state.convSelectMode ? 'Done Selecting' : 'Select Items';
+  }
+  if (!bar) return;
+  bar.classList.toggle('hidden', !state.convSelectMode && total === 0);
+  el('convSelectedCount').textContent = `${total} selected`;
+  el('btnBulkArchiveConv').disabled = total === 0;
+  el('btnBulkDeleteConv').disabled = total === 0;
+
+  const inst = getSelectedInstance();
+  const selAllBtn = el('btnSelectAllConv');
+  if (selAllBtn && inst) {
+    const { convs } = getFilteredConversationsAndCheckpoints(inst);
+    const visibleTotal = convs.length;
+    selAllBtn.textContent = visibleTotal > 0 && total >= visibleTotal ? 'Deselect All' : 'Select All';
   }
 }
 
-function renderRollbackTab(inst) {
+function clearIntelSelections(exitMode = false) {
+  state.selectedInstructions.clear();
+  state.selectedRules.clear();
+  state.selectedSkills.clear();
+  if (exitMode) state.intelSelectMode = false;
+  syncIntelBulkBar();
+}
+
+function syncIntelBulkBar() {
+  const total = state.selectedInstructions.size + state.selectedRules.size + state.selectedSkills.size;
+  const bar = el('intelBulkBar');
+  const modeBtn = el('btnSelectIntelMode');
+  if (modeBtn) {
+    modeBtn.classList.toggle('select-active', state.intelSelectMode);
+    modeBtn.textContent = state.intelSelectMode ? 'Done Selecting' : 'Select Items';
+  }
+  if (!bar) return;
+  bar.classList.toggle('hidden', !state.intelSelectMode && total === 0);
+  el('intelSelectedCount').textContent = `${total} selected`;
+  el('btnBulkEnableIntel').disabled = total === 0;
+  el('btnBulkDisableIntel').disabled = total === 0;
+  el('btnBulkDeleteIntel').disabled = state.selectedInstructions.size === 0;
+
+  const inst = getSelectedInstance();
+  const instrCount = (inst && Array.isArray(inst.customInstructions) ? inst.customInstructions.length : 0);
+  const visibleTotal = instrCount + (state.intelCache.rules || []).length + (state.intelCache.skills || []).length;
+  const selAllBtn = el('btnSelectAllIntel');
+  if (selAllBtn) {
+    selAllBtn.textContent = visibleTotal > 0 && total >= visibleTotal ? 'Deselect All' : 'Select All';
+  }
+}
+
+function clearArchiveSelections(exitMode = false) {
+  state.selectedArchived.clear();
+  if (exitMode) state.archiveSelectMode = false;
+  syncArchiveBulkBar();
+}
+
+function syncArchiveBulkBar() {
+  const total = state.selectedArchived.size;
+  const bar = el('archiveBulkBar');
+  const modeBtn = el('btnSelectArchiveMode');
+  if (modeBtn) {
+    modeBtn.classList.toggle('select-active', state.archiveSelectMode);
+    modeBtn.textContent = state.archiveSelectMode ? 'Done Selecting' : 'Select Items';
+  }
+  if (!bar) return;
+  bar.classList.toggle('hidden', !state.archiveSelectMode && total === 0);
+  el('archiveSelectedCount').textContent = `${total} selected`;
+  const sel = el('bulkArchiveRestoreTarget');
+  if (sel) {
+    sel.innerHTML = state.instances.length
+      ? state.instances.map((i) => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.name)} (:${i.port})</option>`).join('')
+      : '<option value="">Create an instance first</option>';
+    sel.disabled = !state.instances.length;
+    el('btnBulkRestoreArchive').disabled = !state.instances.length || total === 0;
+  }
+  el('btnBulkDeleteArchive').disabled = total === 0;
+  const visibleTotal = getFilteredArchived().length;
+  const selAllBtn = el('btnSelectAllArchive');
+  if (selAllBtn) {
+    selAllBtn.textContent = visibleTotal > 0 && total >= visibleTotal ? 'Deselect All' : 'Select All';
+  }
+}
+
+// ==========================================
+// TAB 1: CONVERSATIONS, PER-CHAT FILE CHANGES & CHECKPOINTS
+// ==========================================
+function flashCopiedButton(btn) {
+  if (!btn) return;
+  const orig = btn.innerHTML;
+  btn.classList.add('copied');
+  btn.innerHTML = `<svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg><span>Copied</span>`;
+  setTimeout(() => { btn.classList.remove('copied'); btn.innerHTML = orig; }, 1500);
+}
+
+function getFilteredConversationsAndCheckpoints(inst) {
+  const q = state.convSearch.trim().toLowerCase();
+  const allConvs = Array.isArray(inst.conversations) ? inst.conversations : [];
+
+  const pinnedId = inst.pinnedConversationId || '';
+  const convs = allConvs
+    .filter((c) => {
+      if (state.folderFilter !== 'all' && (c.folder || '').toLowerCase() !== state.folderFilter.toLowerCase()) return false;
+      if (!q) return true;
+      const legacyMatch = Array.isArray(c.legacyIds) && c.legacyIds.some((lid) => String(lid || '').toLowerCase().includes(q));
+      return legacyMatch || [c.title, c.id, c.latestShortId, c.latestCheckpointId, c.summaryPreview, c.folder].some((v) => String(v || '').toLowerCase().includes(q));
+    })
+    .sort((a, b) => {
+      const aPin = pinnedId && a.id === pinnedId ? 1 : 0;
+      const bPin = pinnedId && b.id === pinnedId ? 1 : 0;
+      if (aPin !== bPin) return bPin - aPin;
+      return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+    });
+
+  return { convs, cps: [] };
+}
+
+function renderConversationsTab(inst) {
+  const { convs } = getFilteredConversationsAndCheckpoints(inst);
+
+  if (el('segChatsCount')) el('segChatsCount').textContent = String(convs.length);
+
+  const notice = el('emptyChatsNotice');
+  notice.classList.toggle('hidden', convs.length > 0 || state.dismissedEmptyNotice);
+
   const convContainer = el('conversationsList');
   convContainer.innerHTML = '';
-  const convs = Array.isArray(inst.conversations) ? inst.conversations : [];
-  if (!convs.length) {
-    convContainer.innerHTML = `<div class="muted" style="padding: 8px 0;">No conversation edits recorded in this session yet.</div>`;
-  } else {
-    for (const conv of convs) {
-      const steps = Array.isArray(conv.steps) ? conv.steps : [];
-      const activeSteps = steps.filter((s) => !s.reverted);
-      const card = document.createElement('div');
-      card.className = 'conv-card';
-      card.innerHTML = `
-        <div class="conv-header">
-          <div>
-            <strong>${escapeHtml(conv.title || conv.id)}</strong>
-            <span class="muted" style="margin-left:8px;">${activeSteps.length}/${steps.length} active step(s) · ${formatTime(conv.updatedAt || conv.createdAt)}</span>
-          </div>
-          <div style="display:flex; gap:6px; flex-shrink:0;">
-            <button class="btn btn-secondary btn-xs btn-conv-rollback" ${inst.serverStatus === 'online' && activeSteps.length > 0 ? '' : 'disabled'}>Rollback Entire Conversation</button>
-            <button class="btn btn-danger-outline btn-xs btn-conv-del">Delete</button>
-          </div>
+
+  for (const conv of convs) {
+    const steps = Array.isArray(conv.steps) ? conv.steps : [];
+    const activeSteps = steps.filter((s) => !s.reverted);
+    const plan = Array.isArray(conv.plan) ? conv.plan : [];
+    const resumeRef = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id)
+      ? conv.id
+      : (conv.latestShortId || conv.id);
+    const isPinned = inst.pinnedConversationId === conv.id;
+    const isPreviewed = state.rightPreview && state.rightPreview.kind === 'conv' && state.rightPreview.id === conv.id;
+    const isChecked = state.selectedConvs.has(conv.id);
+
+    const donePlanCount = plan.filter((p) => p.completed).length;
+    const planHtml = plan.length ? `
+      <div class="conv-plan-inline">
+        <div class="conv-plan-head">
+          <span>Plan Checklist</span>
+          <span class="mono">${donePlanCount}/${plan.length} completed</span>
         </div>
-        <div class="conv-steps">
-          ${steps.length === 0 ? `<div class="muted">No file edits yet.</div>` : steps.slice(-12).map((s) => `
-            <div class="conv-step-row${s.reverted ? ' reverted' : ''}">
-              <div>
-                <span class="muted">#${s.index}</span>
-                <span class="op-pill op-${escapeHtml(s.op)}">${escapeHtml(s.op)}</span>
-                <code>${escapeHtml(s.path)}</code>
-                <span class="muted">(${escapeHtml(s.tool)})</span>
+        ${plan.slice(0, 5).map((m) => `
+          <div class="conv-plan-row${m.completed ? ' done' : ''}">
+            <span class="conv-plan-chk">${m.completed ? '&#10003;' : ''}</span>
+            <span>${escapeHtml(`${m.id}. ${m.task}`)}</span>
+          </div>
+        `).join('')}
+        ${plan.length > 5 ? `<div class="muted" style="font-size:11px; margin-top:2px;">+${plan.length - 5} more milestone(s) — click Plan to view all</div>` : ''}
+      </div>
+    ` : '';
+
+    const card = document.createElement('article');
+    card.className = `conv-card${isPreviewed ? ' selected-preview' : ''}`;
+    card.innerHTML = `
+      <div class="card-select-wrap">
+        ${state.convSelectMode ? `<input type="checkbox" class="card-chk chk-conv" ${isChecked ? 'checked' : ''} />` : ''}
+        <div style="flex:1; min-width:0;">
+          <div class="card-row-top">
+            <div class="card-main-col">
+              <div class="card-title-line">
+                <span class="resume-id-chip btn-copy-rid" title="Click to copy Conversation ID">${escapeHtml(resumeRef)}</span>
+                <strong>${escapeHtml(conv.title || conv.id)}</strong>
+                ${isPinned ? '<span class="pin-badge">Pinned Active</span>' : ''}
+                <span class="folder-tag" title="${escapeHtml(conv.folder || inst.projectDir)}">${escapeHtml(folderLabel(conv.folder || inst.projectDir))}</span>
               </div>
-              ${!s.reverted && inst.serverStatus === 'online' ? `<button class="btn btn-ghost btn-xs btn-step-rollback" data-step="${s.index}">Undo from #${s.index}</button>` : `<span class="muted">${s.reverted ? 'Reverted' : ''}</span>`}
+              <div class="card-meta">
+                ${resumeRef !== conv.id ? `<code>${escapeHtml(conv.id)}</code><span>&middot;</span>` : ''}
+                <span>${activeSteps.length}/${steps.length} file edit${steps.length === 1 ? '' : 's'}</span>
+                ${plan.length ? `<span>&middot; ${donePlanCount}/${plan.length} plan steps</span>` : ''}
+                <span>&middot;</span>
+                <span>Updated ${formatTime(conv.updatedAt || conv.createdAt)}</span>
+              </div>
+              ${conv.summaryPreview ? `<p class="card-summary">${escapeHtml(conv.summaryPreview)}</p>` : ''}
             </div>
-          `).join('')}
-        </div>
-      `;
-      card.querySelector('.btn-conv-rollback').onclick = () => openHistoryConfirmModal({
-        mode: 'rollback-conv',
-        instId: inst.id,
-        convId: conv.id,
-        toStepIndex: 0,
-        title: 'Rollback Entire Conversation?',
-        msg: `Undo all ${activeSteps.length} active file edit(s) made in "${conv.title || conv.id}" in reverse order?`
-      });
-      card.querySelector('.btn-conv-del').onclick = () => openHistoryConfirmModal({
-        mode: 'delete-conv',
-        instId: inst.id,
-        convId: conv.id,
-        title: 'Delete Conversation Record?',
-        msg: `Remove conversation "${conv.title || conv.id}" from the session list? (Files on disk are not changed.)`
-      });
-      card.querySelectorAll('.btn-step-rollback').forEach((btn) => {
-        btn.onclick = () => {
-          const idx = Number(btn.dataset.step);
-          openHistoryConfirmModal({
-            mode: 'rollback-conv',
-            instId: inst.id,
-            convId: conv.id,
-            toStepIndex: Math.max(0, idx - 1),
-            title: `Rollback Steps #${idx}–#${steps.length}?`,
-            msg: `Undo step #${idx} and all later steps in "${conv.title || conv.id}"?`
-          });
-        };
-      });
-      convContainer.appendChild(card);
-    }
-  }
 
-  const liveContainer = el('liveFilesList');
-  liveContainer.innerHTML = '';
-
-  if (!inst.liveFiles.length) {
-    liveContainer.innerHTML = `<div class="muted" style="padding: 8px 0;">No live file edits in this session yet.</div>`;
-  } else {
-    for (const f of inst.liveFiles) {
-      const row = document.createElement('div');
-      row.className = 'list-row';
-      const lastTs = f.times && f.times.length ? formatTime(f.times[f.times.length - 1]) : '';
-      const diffText = (f.added !== null && f.removed !== null) ? `+${f.added} / -${f.removed}` : '';
-      row.innerHTML = `
-        <div class="row-left">
-          <div class="row-title">
-            <span class="op-pill op-${escapeHtml(f.op)}">${escapeHtml(f.op)}</span>
-            <code>${escapeHtml(f.path)}</code>
+            <div class="card-actions">
+              <button class="btn-calm btn-pin-conv ${isPinned ? 'pinned' : ''}" title="${isPinned ? 'Unpin this conversation' : 'Pin so MCP edits automatically attach to this conversation'}">${isPinned ? 'Unpin' : 'Pin'}</button>
+              <button class="btn-calm btn-copy-resume">Copy Resume Prompt</button>
+              ${plan.length ? `<button class="btn-calm btn-open-plan" title="View plan checklist in preview">Plan (${donePlanCount}/${plan.length})</button>` : ''}
+              <button class="btn-calm btn-open-changes" title="View file changes, inline diffs & rollback">Changes (${steps.length})</button>
+              <button class="btn-calm btn-rename-conv">Rename</button>
+              <button class="btn-calm btn-archive-conv">Archive</button>
+            </div>
           </div>
-          <div class="row-sub">${diffText ? `${diffText} · ` : ''}Tools: ${(f.tools || []).join(', ') || 'AI'} ${lastTs ? `· ${lastTs}` : ''}</div>
+          ${planHtml}
         </div>
-        <button class="btn btn-secondary btn-sm btn-revert" ${inst.serverStatus === 'online' ? '' : 'disabled'}>Rollback</button>
-      `;
-      row.querySelector('.btn-revert').onclick = () => openRevertModal(inst.id, f.path);
-      liveContainer.appendChild(row);
+      </div>
+    `;
+
+    card.onclick = (e) => {
+      if (e.target.closest('button') || e.target.closest('input')) return;
+      if (state.convSelectMode) {
+        if (state.selectedConvs.has(conv.id)) state.selectedConvs.delete(conv.id);
+        else state.selectedConvs.add(conv.id);
+        renderConversationsTab(inst);
+        return;
+      }
+      openConversationPreview(inst, conv, 'md');
+    };
+    const chkConv = card.querySelector('.chk-conv');
+    if (chkConv) {
+      chkConv.onchange = (e) => {
+        if (e.target.checked) state.selectedConvs.add(conv.id);
+        else state.selectedConvs.delete(conv.id);
+        syncConvBulkBar();
+      };
     }
+    const planBtn = card.querySelector('.btn-open-plan');
+    if (planBtn) {
+      planBtn.onclick = (e) => {
+        e.stopPropagation();
+        openConversationPreview(inst, conv, 'plan');
+      };
+    }
+    card.querySelector('.btn-copy-rid').onclick = async (e) => {
+      e.stopPropagation();
+      await window.bridgeApi.copyText(resumeRef);
+      showToast(`Copied ID ${resumeRef}`);
+    };
+    card.querySelector('.btn-pin-conv').onclick = async (e) => {
+      e.stopPropagation();
+      const nextPin = isPinned ? '' : conv.id;
+      await window.bridgeApi.pinConversation(inst.id, nextPin);
+      showToast(nextPin ? `Pinned "${conv.title}" as active conversation` : 'Unpinned conversation', 'info');
+    };
+    const copyBtn = card.querySelector('.btn-copy-resume');
+    copyBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const prompt = buildResumePrompt(resumeRef, conv.title);
+      await window.bridgeApi.copyText(prompt);
+      flashCopiedButton(copyBtn);
+      showToast('Resume prompt copied');
+    };
+    card.querySelector('.btn-open-changes').onclick = (e) => {
+      e.stopPropagation();
+      openConversationPreview(inst, conv, 'changes');
+    };
+    card.querySelector('.btn-rename-conv').onclick = (e) => {
+      e.stopPropagation();
+      openConvModal('rename', inst, conv);
+    };
+    card.querySelector('.btn-archive-conv').onclick = async (e) => {
+      e.stopPropagation();
+      await window.bridgeApi.archiveConversation(inst.id, conv.id);
+      showToast(`Archived "${conv.title}"`, 'info');
+    };
+
+    convContainer.appendChild(card);
   }
 
-  const histContainer = el('historyList');
-  histContainer.innerHTML = '';
-  el('btnClearHistory').disabled = !inst.history.length;
-  if (!inst.history.length) {
-    histContainer.innerHTML = `<div class="muted" style="padding: 8px 0;">No saved change history for this instance yet.</div>`;
-  } else {
-    for (const h of inst.history.slice(0, 80)) {
-      const row = document.createElement('div');
-      row.className = 'list-row';
-      row.innerHTML = `
-        <div class="row-left">
-          <div class="row-title">
-            <span class="op-pill op-${escapeHtml(h.op)}">${escapeHtml(h.op)}</span>
+  // Optional Legacy File History (collapsible, unobtrusive)
+  const legacyBlock = el('legacyHistoryBlock');
+  const hist = Array.isArray(inst.history) ? inst.history : [];
+  if (hist.length > 0) {
+    legacyBlock.classList.remove('hidden');
+    el('legacyHistoryCount').textContent = String(hist.length);
+    el('btnToggleLegacyHistory').textContent = state.showLegacyHistory ? 'Hide' : 'Show';
+    const legacyList = el('legacyHistoryList');
+    legacyList.classList.toggle('hidden', !state.showLegacyHistory);
+    if (state.showLegacyHistory) {
+      legacyList.innerHTML = hist.slice(0, 60).map((h) => `
+        <div class="table-row">
+          <div class="row-left">
+            <span class="op-pill op-${escapeHtml(h.op)}">${opLetter(h.op)}</span>
             <code>${escapeHtml(h.path)}</code>
+            <span class="muted" style="font-size:11px; margin-left:6px;">${escapeHtml(h.tool)} &middot; ${formatTime(h.ts)}</span>
           </div>
-          <div class="row-sub">+${h.added || 0} / -${h.removed || 0} · ${escapeHtml(h.tool)} · ${formatTime(h.ts)}</div>
+          <div class="inline-row">
+            <span class="diff-add mono" style="font-size:11px;">+${h.added || 0}</span>
+            <span class="diff-del mono" style="font-size:11px;">-${h.removed || 0}</span>
+          </div>
         </div>
-        <button class="btn btn-danger-outline btn-xs btn-del-hist" title="Delete history entry">Delete</button>
-      `;
-      row.querySelector('.btn-del-hist').onclick = () => openHistoryConfirmModal({
-        mode: 'delete',
-        instId: inst.id,
-        entryId: h.id,
-        title: 'Delete Rollback History Entry?',
-        msg: `Remove saved change record for "${h.path}" (${formatTime(h.ts)})?`
-      });
-      histContainer.appendChild(row);
+      `).join('');
     }
+  } else {
+    legacyBlock.classList.add('hidden');
+  }
+
+  syncConvBulkBar();
+}
+
+// ==========================================
+// RIGHT PREVIEW SIDEBAR (Antigravity Markdown + Inline Diffs + Plan)
+// ==========================================
+async function openCheckpointPreview(folderPath, checkpointId) {
+  const detail = await window.bridgeApi.getCheckpointDetail(folderPath, checkpointId);
+  if (!detail) {
+    showToast('Checkpoint file not found', 'error');
+    return;
+  }
+  state.rightPreview = {
+    kind: 'checkpoint',
+    id: detail.id,
+    folder: detail.folder || folderPath,
+    data: detail,
+    markdown: detail.content || detail.summaryPreview || ''
+  };
+  state.rightTab = 'md';
+  state.rightCollapsed = false;
+  syncSidebarLayout();
+  renderRightSidebar();
+  const inst = getSelectedInstance();
+  if (inst && state.viewMode === 'instance') renderConversationsTab(inst);
+}
+
+async function ensureLatestStepExpanded(instId, conv) {
+  const steps = Array.isArray(conv && conv.steps) ? conv.steps : [];
+  if (!steps.length) return;
+  const anyExpanded = steps.some((s) => state.expandedDiffSteps.has(`${conv.id}:${s.id}`));
+  const targetStep = steps[steps.length - 1];
+  const key = `${conv.id}:${targetStep.id}`;
+  if (!anyExpanded) state.expandedDiffSteps.add(key);
+  if (!state.stepDiffCache.has(key)) {
+    const snap = await window.bridgeApi.getStepDiff(conv.id, targetStep.id, instId || '');
+    state.stepDiffCache.set(key, snap || { diff: '' });
   }
 }
 
-function renderLogsTab(inst) {
-  const box = el('logsContainer');
-  const filtered = inst.logs.filter((entry) => {
-    if (state.logFilter === 'all') return true;
-    if (state.logFilter === 'error') return entry.level === 'error' || entry.level === 'warn';
-    return entry.source === state.logFilter;
-  });
+async function openConversationPreview(inst, conv, subTab = 'md') {
+  let md = `# ${conv.title || conv.id}\n\n- **Conversation ID:** \`${conv.id}\`\n- **Workspace:** \`${conv.folder || inst.projectDir}\`\n- **Updated:** ${formatTime(conv.updatedAt || conv.createdAt)}\n`;
+  const cpKey = conv.latestCheckpointId || conv.id;
+  const detail = await window.bridgeApi.getCheckpointDetail(conv.folder || inst.projectDir, cpKey);
+  if (detail && detail.content) {
+    md = detail.content;
+  } else if (Array.isArray(conv.steps) && conv.steps.length) {
+    md += `\n## Recent File Edits\n` + conv.steps.slice(-20).map((s) => `- **#${s.index}** \`${s.op.toUpperCase()}\` \`${s.path}\` (+${s.added || 0}/-${s.removed || 0})${s.reverted ? ' *(reverted)*' : ''}`).join('\n');
+  } else {
+    md += `\nNo living context summary written yet. As edits and milestones happen, \`compact_context\` updates this conversation in place automatically.`;
+  }
 
-  if (!filtered.length) {
-    box.innerHTML = `<div class="muted">No logs matching filter.</div>`;
+  state.rightPreview = {
+    kind: 'conv',
+    id: conv.id,
+    instId: inst.id,
+    folder: conv.folder || inst.projectDir,
+    data: conv,
+    markdown: md
+  };
+  state.rightTab = subTab;
+  state.rightCollapsed = false;
+  if (subTab === 'changes') {
+    await ensureLatestStepExpanded(inst.id, conv);
+  }
+  syncSidebarLayout();
+  renderRightSidebar();
+  renderConversationsTab(inst);
+}
+
+function openInstInstructionPreview(inst, item) {
+  const scope = !item.targetFolder || item.targetFolder === 'all' ? 'All Folders' : folderLabel(item.targetFolder);
+  state.rightPreview = {
+    kind: 'inst-instruction',
+    id: item.id,
+    instId: inst.id,
+    folder: item.targetFolder || 'all',
+    data: item,
+    markdown: `# ${item.title}\n\n- **Scope:** ${scope}\n- **Status:** ${item.enabled === false ? 'Disabled' : 'Enabled'}\n\n---\n\n${item.content || ''}`
+  };
+  state.rightCollapsed = false;
+  syncSidebarLayout();
+  renderRightSidebar();
+  renderIntelTab();
+}
+
+function openRulePreview(rule) {
+  state.rightPreview = {
+    kind: 'rule',
+    id: rule.filePath,
+    folder: state.intelCache.folder,
+    data: rule,
+    markdown: rule.content || ''
+  };
+  state.rightCollapsed = false;
+  syncSidebarLayout();
+  renderRightSidebar();
+  renderIntelTab();
+}
+
+async function openSkillPreview(folderPath, skill) {
+  const detail = await window.bridgeApi.readSkillDetail(folderPath, skill.id);
+  if (!detail) {
+    showToast('Could not read skill file', 'error');
+    return;
+  }
+  state.rightPreview = {
+    kind: 'skill',
+    id: detail.id,
+    folder: folderPath,
+    data: detail,
+    markdown: detail.content || ''
+  };
+  state.rightCollapsed = false;
+  syncSidebarLayout();
+  renderRightSidebar();
+  renderIntelTab();
+}
+
+function openArchivePreview(item, cp) {
+  state.rightPreview = {
+    kind: 'archive',
+    id: item.archiveId,
+    folder: item.folder,
+    data: { item, cp },
+    markdown: (cp && cp.content) || `# ${item.title}\n\nArchived from **${item.sourceInstanceName || 'Deleted Instance'}**.`
+  };
+  state.rightCollapsed = false;
+  syncSidebarLayout();
+  renderRightSidebar();
+}
+
+async function toggleStepDiff(convId, stepId, instId = '') {
+  const key = `${convId}:${stepId}`;
+  if (state.expandedDiffSteps.has(key)) {
+    state.expandedDiffSteps.delete(key);
+    renderRightSidebar();
+    return;
+  }
+  state.expandedDiffSteps.add(key);
+  if (!state.stepDiffCache.has(key)) {
+    const snap = await window.bridgeApi.getStepDiff(convId, stepId, instId);
+    state.stepDiffCache.set(key, snap || { diff: '' });
+  }
+  renderRightSidebar();
+}
+
+function renderRightSidebar() {
+  const p = state.rightPreview;
+  const badges = el('rightBadges');
+  const titleEl = el('rightTitle');
+  const metaEl = el('rightMeta');
+  const subTabs = el('rightSubTabs');
+  const body = el('rightBody');
+  const footer = el('rightFooter');
+
+  if (!p) {
+    badges.innerHTML = '';
+    titleEl.textContent = 'Preview';
+    metaEl.textContent = 'Select a conversation, checkpoint, rule, or skill';
+    subTabs.classList.add('hidden');
+    footer.classList.add('hidden');
+    body.innerHTML = `
+      <div class="right-empty">
+        <svg class="svg-ic" style="width:28px;height:28px;opacity:0.45;margin-bottom:10px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+        <div>Select any conversation, checkpoint, project rule, or skill to preview formatted Markdown and file diffs here.</div>
+      </div>
+    `;
     return;
   }
 
-  box.innerHTML = filtered.map((entry) => `
-    <div class="log-line">
-      <span class="log-ts">[${formatTime(entry.ts)}]</span>
-      <span class="log-src ${escapeHtml(entry.source)}">${escapeHtml(entry.source.toUpperCase())}</span>
-      <span class="log-msg ${escapeHtml(entry.level)}">${escapeHtml(entry.message)}</span>
-    </div>
-  `).join('');
+  // Refresh live conversation reference if previewing a conversation
+  let liveConv = p.data;
+  const inst = getSelectedInstance();
+  if (p.kind === 'conv' && inst) {
+    const found = (inst.conversations || []).find((c) => c.id === p.id);
+    if (found) liveConv = found;
+  }
 
-  if (el('chkAutoScroll').checked) {
-    box.scrollTop = box.scrollHeight;
+  if (p.kind === 'conv') {
+    const steps = Array.isArray(liveConv.steps) ? liveConv.steps : [];
+    const activeSteps = steps.filter((s) => !s.reverted);
+    const plan = Array.isArray(liveConv.plan) ? liveConv.plan : [];
+    const rid = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(liveConv.id)
+      ? liveConv.id
+      : (liveConv.latestShortId || liveConv.id);
+
+    badges.innerHTML = `
+      <span class="resume-id-chip">${escapeHtml(rid)}</span>
+      <span class="folder-tag">${escapeHtml(folderLabel(liveConv.folder || p.folder))}</span>
+      ${inst && inst.pinnedConversationId === liveConv.id ? '<span class="pin-badge">Pinned</span>' : ''}
+    `;
+    titleEl.textContent = liveConv.title || liveConv.id;
+    metaEl.textContent = `${rid !== liveConv.id ? `${liveConv.id} · ` : ''}${formatTime(liveConv.updatedAt || liveConv.createdAt)}`;
+
+    subTabs.classList.remove('hidden');
+    el('rsubChangesCount').textContent = `(${steps.length})`;
+    el('rsubPlanCount').textContent = `(${plan.length})`;
+    subTabs.querySelectorAll('.rsub-btn').forEach((b) => b.classList.toggle('active', b.dataset.rtab === state.rightTab));
+
+    if (state.rightTab === 'changes') {
+      if (!steps.length) {
+        body.innerHTML = `<div class="empty-inline">No file edits recorded in this conversation yet.</div>`;
+      } else {
+        const allExpanded = steps.every((s) => state.expandedDiffSteps.has(`${liveConv.id}:${s.id}`));
+        body.innerHTML = `
+          <div class="inline-between" style="margin-bottom:10px; flex-wrap:wrap;">
+            <span class="muted" style="font-size:11.5px;">${activeSteps.length}/${steps.length} active edit(s)</span>
+            <div class="inline-row">
+              <button id="btnRightExpandAll" class="btn btn-secondary btn-xs">${allExpanded ? 'Collapse All' : 'Expand All'}</button>
+              <button id="btnRightRollbackAll" class="btn btn-danger-outline btn-xs" ${activeSteps.length ? '' : 'disabled'}>Rollback All</button>
+            </div>
+          </div>
+          <div id="rightStepsWrap"></div>
+        `;
+        const wrap = body.querySelector('#rightStepsWrap');
+        for (const s of [...steps].reverse()) {
+          const key = `${liveConv.id}:${s.id}`;
+          const isOpen = state.expandedDiffSteps.has(key);
+          const snap = state.stepDiffCache.get(key);
+          const item = document.createElement('div');
+          item.className = `step-item${s.reverted ? ' reverted' : ''}`;
+          item.innerHTML = `
+            <div class="step-item-head">
+              <div class="step-item-left">
+                <span class="muted mono" style="font-size:10.5px;">#${s.index}</span>
+                <span class="op-pill op-${escapeHtml(s.op)}">${opLetter(s.op)}</span>
+                <code class="step-item-path" title="${escapeHtml(s.path)}">${escapeHtml(s.path)}</code>
+              </div>
+              <div class="inline-row" style="flex-shrink:0;">
+                <span class="diff-add mono" style="font-size:10.5px;">+${s.added || 0}</span>
+                <span class="diff-del mono" style="font-size:10.5px;">-${s.removed || 0}</span>
+                ${!s.reverted ? `<button class="btn btn-ghost btn-xs btn-revert-step" title="Revert just this edit">Revert</button>` : '<span class="muted" style="font-size:10.5px;">Reverted</span>'}
+              </div>
+            </div>
+            ${isOpen ? `<div class="step-diff-body">${window.VizRender.renderUnifiedDiff((snap && snap.diff) || s.diff || '')}</div>` : ''}
+          `;
+          item.querySelector('.step-item-head').onclick = (e) => {
+            if (e.target.closest('button')) return;
+            toggleStepDiff(liveConv.id, s.id, p.instId);
+          };
+          const revBtn = item.querySelector('.btn-revert-step');
+          if (revBtn) {
+            revBtn.onclick = async (e) => {
+              e.stopPropagation();
+              const res = await window.bridgeApi.revertSingleStep(p.instId, liveConv.id, s.id);
+              showToast(res && res.ok ? `Reverted ${s.path}` : `Revert failed: ${(res && res.error) || 'Unavailable'}`, res && res.ok ? 'success' : 'error');
+            };
+          }
+          wrap.appendChild(item);
+        }
+        const expAllBtn = body.querySelector('#btnRightExpandAll');
+        if (expAllBtn) {
+          expAllBtn.onclick = async () => {
+            if (allExpanded) {
+              for (const s of steps) state.expandedDiffSteps.delete(`${liveConv.id}:${s.id}`);
+              renderRightSidebar();
+            } else {
+              await Promise.all(steps.map(async (s) => {
+                const key = `${liveConv.id}:${s.id}`;
+                state.expandedDiffSteps.add(key);
+                if (!state.stepDiffCache.has(key)) {
+                  const snap = await window.bridgeApi.getStepDiff(liveConv.id, s.id, p.instId);
+                  state.stepDiffCache.set(key, snap || { diff: '' });
+                }
+              }));
+              renderRightSidebar();
+            }
+          };
+        }
+        const rbAll = body.querySelector('#btnRightRollbackAll');
+        if (rbAll) {
+          rbAll.onclick = () => openHistoryConfirmModal({
+            mode: 'rollback-conv',
+            instId: p.instId,
+            convId: liveConv.id,
+            toStepIndex: 0,
+            title: 'Rollback Entire Conversation?',
+            msg: `Undo all ${activeSteps.length} active file edit(s) made in "${liveConv.title}" in reverse order?`
+          });
+        }
+      }
+    } else if (state.rightTab === 'plan') {
+      if (!plan.length) {
+        body.innerHTML = `<div class="empty-inline">No active plan milestones recorded for this conversation yet.</div>`;
+      } else {
+        const mdPlan = plan.map((m) => `- [${m.completed ? 'x' : ' '}] ${m.id}. ${m.task}`).join('\n');
+        body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(`## Active Plan Checklist\n\n${mdPlan}`)}</div>`;
+      }
+    } else {
+      body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(p.markdown)}</div>`;
+      // Make file paths in Markdown clickable to jump straight to their diff in File Changes & Diffs
+      if (steps.length) {
+        const stepByPath = new Map();
+        for (const s of steps) stepByPath.set(String(s.path || '').toLowerCase(), s);
+        body.querySelectorAll('.md-doc code').forEach((codeEl) => {
+          const txt = codeEl.textContent.trim();
+          const matchedStep = stepByPath.get(txt.toLowerCase());
+          if (matchedStep) {
+            codeEl.style.cursor = 'pointer';
+            codeEl.style.borderColor = 'var(--accent-border)';
+            codeEl.title = `Click to inspect diff for ${matchedStep.path}`;
+            codeEl.onclick = async () => {
+              state.rightTab = 'changes';
+              const key = `${liveConv.id}:${matchedStep.id}`;
+              state.expandedDiffSteps.add(key);
+              if (!state.stepDiffCache.has(key)) {
+                const snap = await window.bridgeApi.getStepDiff(liveConv.id, matchedStep.id, p.instId);
+                state.stepDiffCache.set(key, snap || { diff: '' });
+              }
+              renderRightSidebar();
+            };
+          }
+        });
+      }
+    }
+
+    footer.classList.remove('hidden');
+    footer.innerHTML = `
+      <button id="btnRFootId" class="btn btn-secondary btn-sm">Copy ID</button>
+      <button id="btnRFootPrompt" class="btn btn-primary btn-sm">Copy Resume Prompt</button>
+    `;
+    footer.querySelector('#btnRFootId').onclick = async () => { await window.bridgeApi.copyText(rid); showToast(`Copied ${rid}`); };
+    footer.querySelector('#btnRFootPrompt').onclick = async () => {
+      await window.bridgeApi.copyText(buildResumePrompt(rid, liveConv.title));
+      showToast('Copied resume prompt');
+    };
+    return;
+  }
+
+  subTabs.classList.add('hidden');
+  body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(p.markdown)}</div>`;
+
+  if (p.kind === 'checkpoint') {
+    const cp = p.data;
+    const rid = cp.shortId || cp.id;
+    badges.innerHTML = `<span class="resume-id-chip">${escapeHtml(rid)}</span><span class="folder-tag">${escapeHtml(folderLabel(cp.folder))}</span>`;
+    titleEl.textContent = cp.title || 'Saved Context Checkpoint';
+    metaEl.textContent = `${cp.id} · ${formatTime(cp.createdAt)}`;
+    footer.classList.remove('hidden');
+    footer.innerHTML = `
+      <button id="btnRFootId" class="btn btn-secondary btn-sm">Copy Resume ID</button>
+      <button id="btnRFootPrompt" class="btn btn-primary btn-sm">Copy Resume Prompt</button>
+    `;
+    footer.querySelector('#btnRFootId').onclick = async () => { await window.bridgeApi.copyText(rid); showToast(`Copied ${rid}`); };
+    footer.querySelector('#btnRFootPrompt').onclick = async () => { await window.bridgeApi.copyText(buildResumePrompt(rid, cp.title)); showToast('Copied resume prompt'); };
+  } else if (p.kind === 'inst-instruction') {
+    const item = p.data;
+    const scope = !item.targetFolder || item.targetFolder === 'all' ? 'All Folders' : folderLabel(item.targetFolder);
+    badges.innerHTML = `<span class="scope-tag project">Instance Instruction</span><span class="folder-tag">${escapeHtml(scope)}</span>`;
+    titleEl.textContent = item.title || 'Custom Instruction';
+    metaEl.textContent = item.enabled === false ? 'Disabled' : 'Active in MCP instructions';
+    footer.classList.remove('hidden');
+    footer.innerHTML = `
+      <button id="btnRFootEditInstr" class="btn btn-primary btn-sm">Edit Instruction</button>
+    `;
+    footer.querySelector('#btnRFootEditInstr').onclick = () => {
+      const i = getSelectedInstance();
+      if (i) openInstInstructionModal(i, item);
+    };
+  } else if (p.kind === 'rule') {
+    const r = p.data;
+    badges.innerHTML = `<span class="scope-tag project">Project Rule</span>`;
+    titleEl.textContent = r.name;
+    metaEl.textContent = r.filePath;
+    footer.classList.remove('hidden');
+    footer.innerHTML = `
+      <button id="btnRFootOpenVsc" class="btn btn-secondary btn-sm">Open in VS Code</button>
+      <button id="btnRFootEditRule" class="btn btn-primary btn-sm">Edit Rule</button>
+    `;
+    footer.querySelector('#btnRFootOpenVsc').onclick = () => window.bridgeApi.openVscode(r.filePath);
+    footer.querySelector('#btnRFootEditRule').onclick = () => openRuleEditorModal(r.name, r.content);
+  } else if (p.kind === 'skill') {
+    const sk = p.data;
+    badges.innerHTML = `<span class="scope-tag ${sk.scope === 'project' ? 'project' : ''}">${escapeHtml(sk.scope)} skill</span>`;
+    titleEl.textContent = sk.name;
+    metaEl.textContent = sk.filePath;
+    footer.classList.remove('hidden');
+    footer.innerHTML = `
+      <button id="btnRFootOpenVsc" class="btn btn-secondary btn-sm">Open in VS Code</button>
+      <button id="btnRFootUseSkill" class="btn btn-primary btn-sm">Copy Skill Prompt</button>
+    `;
+    footer.querySelector('#btnRFootOpenVsc').onclick = () => window.bridgeApi.openVscode(sk.filePath);
+    footer.querySelector('#btnRFootUseSkill').onclick = async () => {
+      await window.bridgeApi.copyText(`@${state.settings.brandTitle || 'VizBridge'} read_skill name="${sk.name}"`);
+      showToast(`Copied prompt for skill "${sk.name}"`);
+    };
+  } else if (p.kind === 'archive') {
+    const { item, cp } = p.data;
+    const rid = item.latestShortId || item.conversationId;
+    badges.innerHTML = `<span class="resume-id-chip">${escapeHtml(rid)}</span><span class="folder-tag">Archived</span>`;
+    titleEl.textContent = item.title;
+    metaEl.textContent = `From ${item.sourceInstanceName || 'Deleted Instance'} · ${formatTime(item.archivedAt)}`;
+    footer.classList.add('hidden');
+    void cp;
   }
 }
 
+// ==========================================
+// TAB 2: PROJECT RULES & PC/PROJECT SKILLS
+// ==========================================
+function openInstInstructionModal(inst, item = null) {
+  state.instInstrEditId = item ? item.id : null;
+  el('instInstrModalTitle').textContent = item ? 'Edit Instance Instruction' : 'Add Instance Instruction';
+  el('instInstrTitle').value = item ? (item.title || '') : '';
+  el('instInstrContent').value = item ? (item.content || '') : '';
+  el('instInstrEnabled').checked = item ? item.enabled !== false : true;
+  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+  const currentTarget = item ? (item.targetFolder || 'all') : 'all';
+  el('instInstrFolder').innerHTML =
+    `<option value="all" ${currentTarget === 'all' ? 'selected' : ''}>All Folders in this Instance</option>` +
+    folders.map((f) => `<option value="${escapeHtml(f)}" ${currentTarget.toLowerCase() === f.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
+  el('instInstructionModal').classList.remove('hidden');
+  setTimeout(() => el('instInstrTitle').focus(), 20);
+}
+
+function renderIntelTab() {
+  const inst = getSelectedInstance();
+  const customInstrs = inst && Array.isArray(inst.customInstructions) ? inst.customInstructions : [];
+  const rules = state.intelCache.rules || [];
+  const skills = state.intelCache.skills || [];
+  const disabledRules = new Set((state.settings.disabledRules || []).map((s) => String(s || '').toLowerCase()));
+  const disabledSkills = new Set((state.settings.disabledSkills || []).map((s) => String(s || '').toLowerCase()));
+  el('tabBadgeIntel').textContent = String(customInstrs.length + rules.length + skills.length);
+
+  const instrList = el('instInstructionsList');
+  if (instrList) {
+    instrList.innerHTML = '';
+    if (!customInstrs.length) {
+      instrList.innerHTML = `<div class="empty-inline">No instance system instructions yet. Click <strong>+ Add Instruction</strong> to target all folders or specific folders in this instance.</div>`;
+    } else {
+      for (const item of customInstrs) {
+        const isAll = !item.targetFolder || item.targetFolder === 'all';
+        const scopeLabel = isAll ? 'All Folders' : folderLabel(item.targetFolder);
+        const matchesActive = isAll || (inst && inst.projectDir.toLowerCase() === String(item.targetFolder).toLowerCase());
+        const isChecked = state.selectedInstructions.has(item.id);
+        const card = document.createElement('article');
+        card.className = `intel-card${state.rightPreview && state.rightPreview.kind === 'inst-instruction' && state.rightPreview.id === item.id ? ' selected-preview' : ''}`;
+        card.style.opacity = item.enabled === false ? '0.62' : '1';
+        card.innerHTML = `
+          <div class="card-select-wrap">
+            ${state.intelSelectMode ? `<input type="checkbox" class="card-chk chk-instr" ${isChecked ? 'checked' : ''} />` : ''}
+            <div class="card-row-top">
+              <div class="card-main-col">
+                <div class="card-title-line">
+                  <span class="scope-tag ${matchesActive && item.enabled !== false ? 'project' : ''}">${escapeHtml(scopeLabel)}</span>
+                  <strong>${escapeHtml(item.title || 'Custom Instruction')}</strong>
+                  ${item.enabled === false ? '<span class="badge">Disabled</span>' : ''}
+                </div>
+                <p class="card-summary">${escapeHtml(item.content || '')}</p>
+              </div>
+              <div class="card-actions">
+                <button class="btn-calm btn-instr-tog">${item.enabled === false ? 'Enable' : 'Disable'}</button>
+                <button class="btn-calm btn-instr-edit">Edit</button>
+                <button class="btn-icon-trash btn-instr-del" title="Delete instruction">
+                  <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+        card.onclick = (e) => {
+          if (e.target.closest('button') || e.target.closest('input')) return;
+          if (state.intelSelectMode) {
+            if (state.selectedInstructions.has(item.id)) state.selectedInstructions.delete(item.id);
+            else state.selectedInstructions.add(item.id);
+            renderIntelTab();
+            return;
+          }
+          openInstInstructionPreview(inst, item);
+        };
+        const chkInstr = card.querySelector('.chk-instr');
+        if (chkInstr) {
+          chkInstr.onchange = (e) => {
+            if (e.target.checked) state.selectedInstructions.add(item.id);
+            else state.selectedInstructions.delete(item.id);
+            syncIntelBulkBar();
+          };
+        }
+        card.querySelector('.btn-instr-tog').onclick = async (e) => {
+          e.stopPropagation();
+          await window.bridgeApi.toggleInstanceInstruction(inst.id, item.id, item.enabled === false);
+          showToast(item.enabled === false ? 'Instruction enabled' : 'Instruction disabled', 'info');
+        };
+        card.querySelector('.btn-instr-edit').onclick = (e) => { e.stopPropagation(); openInstInstructionModal(inst, item); };
+        card.querySelector('.btn-instr-del').onclick = async (e) => {
+          e.stopPropagation();
+          await window.bridgeApi.deleteInstanceInstruction(inst.id, item.id);
+          if (state.rightPreview && state.rightPreview.id === item.id) state.rightPreview = null;
+          renderRightSidebar();
+          showToast('Deleted instruction', 'info');
+        };
+        instrList.appendChild(card);
+      }
+    }
+  }
+
+  const rulesList = el('rulesList');
+  rulesList.innerHTML = '';
+  if (!rules.length) {
+    rulesList.innerHTML = `<div class="empty-inline">No <code>AGENTS.md</code> or <code>.vizbridgerules</code> found in this workspace yet. Click <strong>Create / Edit AGENTS.md</strong> to auto-inject project rules into every chat.</div>`;
+  } else {
+    for (const r of rules) {
+      const ruleKey = String(r.filePath || '').toLowerCase();
+      const isDisabled = disabledRules.has(ruleKey);
+      const isChecked = state.selectedRules.has(ruleKey);
+      const card = document.createElement('article');
+      card.className = `intel-card${state.rightPreview && state.rightPreview.kind === 'rule' && state.rightPreview.id === r.filePath ? ' selected-preview' : ''}`;
+      card.style.opacity = isDisabled ? '0.62' : '1';
+      card.innerHTML = `
+        <div class="card-select-wrap">
+          ${state.intelSelectMode ? `<input type="checkbox" class="card-chk chk-rule" ${isChecked ? 'checked' : ''} />` : ''}
+          <div class="card-row-top">
+            <div class="card-main-col">
+              <div class="card-title-line">
+                <span class="scope-tag ${isDisabled ? '' : 'project'}">${isDisabled ? 'Disabled' : 'Auto-Loaded'}</span>
+                <strong>${escapeHtml(r.name)}</strong>
+                <span class="muted" style="font-size:11px;">${Math.round((r.size || 0) / 1024 * 10) / 10} KB</span>
+              </div>
+              <div class="card-meta"><code>${escapeHtml(r.filePath)}</code></div>
+            </div>
+            <div class="card-actions">
+              <button class="btn-calm btn-rule-tog">${isDisabled ? 'Enable' : 'Disable'}</button>
+              <button class="btn-calm btn-rule-preview">Preview MD</button>
+              <button class="btn-calm btn-rule-edit">Edit</button>
+            </div>
+          </div>
+        </div>
+      `;
+      card.onclick = (e) => {
+        if (e.target.closest('button') || e.target.closest('input')) return;
+        if (state.intelSelectMode) {
+          if (state.selectedRules.has(ruleKey)) state.selectedRules.delete(ruleKey);
+          else state.selectedRules.add(ruleKey);
+          renderIntelTab();
+          return;
+        }
+        openRulePreview(r);
+      };
+      const chkRule = card.querySelector('.chk-rule');
+      if (chkRule) {
+        chkRule.onchange = (e) => {
+          if (e.target.checked) state.selectedRules.add(ruleKey);
+          else state.selectedRules.delete(ruleKey);
+          syncIntelBulkBar();
+        };
+      }
+      card.querySelector('.btn-rule-tog').onclick = async (e) => {
+        e.stopPropagation();
+        const res = await window.bridgeApi.bulkSetIntelEnabled(inst ? inst.id : null, { rulePaths: [ruleKey], enabled: isDisabled });
+        if (res && res.settings) state.settings = { ...state.settings, ...res.settings };
+        renderIntelTab();
+        showToast(isDisabled ? `Enabled ${r.name}` : `Disabled ${r.name}`, 'info');
+      };
+      card.querySelector('.btn-rule-preview').onclick = (e) => { e.stopPropagation(); openRulePreview(r); };
+      card.querySelector('.btn-rule-edit').onclick = (e) => { e.stopPropagation(); openRuleEditorModal(r.name, r.content); };
+      rulesList.appendChild(card);
+    }
+  }
+
+  const skillsList = el('skillsList');
+  skillsList.innerHTML = '';
+  if (!skills.length) {
+    skillsList.innerHTML = `<div class="empty-inline">No skills found yet. Drop <code>SKILL.md</code> folders into <code>~/.vizbridge/skills</code>, <code>~/.gemini/skills</code>, <code>~/.agents/skills</code>, or <code>&lt;project&gt;/skills</code> and click Refresh.</div>`;
+  } else {
+    const sortedSkills = [...skills].sort((a, b) => {
+      const aDis = disabledSkills.has(String(a.id || '').toLowerCase()) ? 1 : 0;
+      const bDis = disabledSkills.has(String(b.id || '').toLowerCase()) ? 1 : 0;
+      if (aDis !== bDis) return aDis - bDis;
+      if (a.scope !== b.scope) return a.scope === 'project' ? -1 : 1;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+    for (const sk of sortedSkills) {
+      const skKey = String(sk.id || '').toLowerCase();
+      const isDisabled = disabledSkills.has(skKey);
+      const isChecked = state.selectedSkills.has(skKey);
+      const showFolderTag = state.folderFilter === 'all' && sk.scope === 'project' && sk.projectFolder;
+      const card = document.createElement('article');
+      card.className = `intel-card${state.rightPreview && state.rightPreview.kind === 'skill' && state.rightPreview.id === sk.id ? ' selected-preview' : ''}`;
+      card.style.opacity = isDisabled ? '0.62' : '1';
+      card.innerHTML = `
+        <div class="card-select-wrap">
+          ${state.intelSelectMode ? `<input type="checkbox" class="card-chk chk-skill" ${isChecked ? 'checked' : ''} />` : ''}
+          <div class="card-row-top">
+            <div class="card-main-col">
+              <div class="card-title-line">
+                <span class="scope-tag ${sk.scope === 'project' && !isDisabled ? 'project' : ''}">${escapeHtml(sk.scope)}</span>
+                ${showFolderTag ? `<span class="folder-tag" title="${escapeHtml(sk.projectFolder)}">${escapeHtml(folderLabel(sk.projectFolder))}</span>` : ''}
+                <strong>${escapeHtml(sk.name)}</strong>
+                ${isDisabled ? '<span class="badge">Disabled</span>' : ''}
+              </div>
+              <p class="card-summary">${escapeHtml(sk.description)}</p>
+            </div>
+            <div class="card-actions">
+              <button class="btn-calm btn-sk-tog">${isDisabled ? 'Enable' : 'Disable'}</button>
+              <button class="btn-calm btn-sk-preview">Preview MD</button>
+              <button class="btn-calm btn-sk-copy">Copy Prompt</button>
+            </div>
+          </div>
+        </div>
+      `;
+      const skillLookupDir = sk.projectFolder || (inst ? getIntelTargetForCurrentFilter(inst) : state.intelCache.folder);
+      card.onclick = (e) => {
+        if (e.target.closest('button') || e.target.closest('input')) return;
+        if (state.intelSelectMode) {
+          if (state.selectedSkills.has(skKey)) state.selectedSkills.delete(skKey);
+          else state.selectedSkills.add(skKey);
+          renderIntelTab();
+          return;
+        }
+        openSkillPreview(skillLookupDir, sk);
+      };
+      const chkSk = card.querySelector('.chk-skill');
+      if (chkSk) {
+        chkSk.onchange = (e) => {
+          if (e.target.checked) state.selectedSkills.add(skKey);
+          else state.selectedSkills.delete(skKey);
+          syncIntelBulkBar();
+        };
+      }
+      card.querySelector('.btn-sk-tog').onclick = async (e) => {
+        e.stopPropagation();
+        const res = await window.bridgeApi.bulkSetIntelEnabled(inst ? inst.id : null, { skillIds: [skKey], enabled: isDisabled });
+        if (res && res.settings) state.settings = { ...state.settings, ...res.settings };
+        renderIntelTab();
+        showToast(isDisabled ? `Enabled skill "${sk.name}"` : `Disabled skill "${sk.name}"`, 'info');
+      };
+      card.querySelector('.btn-sk-preview').onclick = (e) => { e.stopPropagation(); openSkillPreview(skillLookupDir, sk); };
+      card.querySelector('.btn-sk-copy').onclick = async (e) => {
+        e.stopPropagation();
+        await window.bridgeApi.copyText(`@${state.settings.brandTitle || 'VizBridge'} read_skill name="${sk.name}"`);
+        showToast(`Copied skill prompt for "${sk.name}"`);
+      };
+      skillsList.appendChild(card);
+    }
+  }
+  syncIntelBulkBar();
+}
+
+function openRuleEditorModal(fileName = 'AGENTS.md', content = '') {
+  el('ruleFileSelect').value = ['AGENTS.md', '.vizbridgerules', 'CLAUDE.md', '.cursorrules'].includes(fileName) ? fileName : 'AGENTS.md';
+  el('ruleContentInput').value = content || '';
+  el('ruleEditorModal').classList.remove('hidden');
+}
+
+// ==========================================
+// TAB 3: COMMANDS & TAB 4: LOGS
+// ==========================================
 function formatCommandLogText(cmd) {
   const header = `Command: ${cmd.command}\nStatus: ${cmd.status}${cmd.code !== null ? ` (exit ${cmd.code})` : ''}\nStarted: ${formatTime(cmd.startTime)}${cmd.endTime ? ` · Ended: ${formatTime(cmd.endTime)}` : ''}`;
   const body = cmd.output && cmd.output.trim() ? cmd.output : '(No output captured yet)';
@@ -430,98 +1673,272 @@ function updateCmdLogModalIfOpen(inst) {
   const wasAtBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
   pre.textContent = cmd.output && cmd.output.length ? cmd.output : '(No output captured yet)';
   if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
-  const stopBtn = el('btnCmdLogStop');
-  if (cmd.status === 'running') {
-    stopBtn.classList.remove('hidden');
-  } else {
-    stopBtn.classList.add('hidden');
-  }
-}
-
-function openCmdLogModal(inst, cmd) {
-  state.activeCmdLog = { instId: inst.id, cmdId: cmd.id };
-  updateCmdLogModalIfOpen(inst);
-  el('cmdLogModal').classList.remove('hidden');
-  const pre = el('cmdLogContent');
-  pre.scrollTop = pre.scrollHeight;
+  el('btnCmdLogStop').classList.toggle('hidden', cmd.status !== 'running');
 }
 
 function renderCommandsTab(inst) {
   const list = el('commandsList');
   list.innerHTML = '';
   if (!inst.commands.length) {
-    list.innerHTML = `<div class="muted" style="padding: 8px 0;">No AI commands executed in this session yet.</div>`;
+    list.innerHTML = `
+      <div class="empty-inline">
+        <div style="font-size:13.5px; font-weight:600; color:var(--text); margin-bottom:4px;">No shell commands executed yet</div>
+        <div style="margin-bottom:12px;">Live shell output, exit codes, and stop controls appear here when your AI client runs commands.</div>
+        <span class="summary-badge approval mode-${inst.approvalMode}" style="cursor:default;">Approval Mode: ${escapeHtml(approvalLabel(inst.approvalMode))}</span>
+      </div>
+    `;
     return;
   }
-
-  // Sort running commands on top (newest first), followed by completed commands (newest first)
-  const sorted = [...inst.commands].sort((a, b) => {
-    const aRun = a.status === 'running' ? 1 : 0;
-    const bRun = b.status === 'running' ? 1 : 0;
-    if (aRun !== bRun) return bRun - aRun;
-    return (b.startTime || 0) - (a.startTime || 0);
-  });
-
+  const sorted = [...inst.commands].sort((a, b) => ((b.status === 'running') - (a.status === 'running')) || ((b.startTime || 0) - (a.startTime || 0)));
   for (const cmd of sorted) {
     const isRunning = cmd.status === 'running';
     const row = document.createElement('div');
     row.className = `list-row${isRunning ? ' list-row-running' : ''}`;
     row.innerHTML = `
       <div class="row-left">
-        <div class="row-title">
-          ${isRunning ? `<span class="cmd-running-pill">RUNNING</span>` : ''}
-          <code>${escapeHtml(cmd.command)}</code>
-        </div>
-        <div class="row-sub">Status: ${escapeHtml(cmd.status)} ${cmd.code !== null ? `(exit ${cmd.code})` : ''} · ${formatTime(cmd.startTime)}</div>
+        <div class="row-title">${isRunning ? '<span class="cmd-running-pill">RUNNING</span>' : ''}<code>${escapeHtml(cmd.command)}</code></div>
+        <div class="row-sub">Status: ${escapeHtml(cmd.status)} ${cmd.code !== null ? `(exit ${cmd.code})` : ''} &middot; ${formatTime(cmd.startTime)}</div>
       </div>
-      <div style="display:flex; gap:6px; flex-shrink:0;">
-        <button class="btn btn-secondary btn-xs btn-cmd-view">View Log</button>
-        <button class="btn btn-secondary btn-xs btn-cmd-copy">Copy Log</button>
-        ${isRunning ? `<button class="btn btn-danger btn-xs btn-cmd-stop">Stop</button>` : ''}
+      <div class="inline-row">
+        <button class="btn-calm btn-cmd-view">View Log</button>
+        <button class="btn-calm btn-cmd-copy">Copy</button>
+        ${isRunning ? '<button class="btn btn-danger btn-xs btn-cmd-stop">Stop</button>' : ''}
       </div>
     `;
-    row.querySelector('.btn-cmd-view').onclick = () => openCmdLogModal(inst, cmd);
-    row.querySelector('.btn-cmd-copy').onclick = async () => {
-      await window.bridgeApi.copyText(formatCommandLogText(cmd));
-      showToast('Copied command log');
+    row.querySelector('.btn-cmd-view').onclick = () => {
+      state.activeCmdLog = { instId: inst.id, cmdId: cmd.id };
+      updateCmdLogModalIfOpen(inst);
+      el('cmdLogModal').classList.remove('hidden');
     };
+    row.querySelector('.btn-cmd-copy').onclick = async () => { await window.bridgeApi.copyText(formatCommandLogText(cmd)); showToast('Copied command log'); };
     if (isRunning) {
-      row.querySelector('.btn-cmd-stop').onclick = async () => {
-        await window.bridgeApi.stopCommand(inst.id, cmd.id);
-        showToast('Stop signal sent to command');
-      };
+      row.querySelector('.btn-cmd-stop').onclick = async () => { await window.bridgeApi.stopCommand(inst.id, cmd.id); showToast('Stop signal sent', 'info'); };
     }
     list.appendChild(row);
   }
-
   updateCmdLogModalIfOpen(inst);
+}
+
+function renderLogsTab(inst) {
+  const box = el('logsContainer');
+  const filtered = inst.logs.filter((entry) => {
+    if (state.logFilter === 'all') return true;
+    if (state.logFilter === 'error') return entry.level === 'error' || entry.level === 'warn';
+    return entry.source === state.logFilter;
+  });
+  if (!filtered.length) {
+    box.innerHTML = `<div class="muted">No logs matching filter.</div>`;
+    return;
+  }
+  box.innerHTML = filtered.map((entry) => `
+    <div class="log-line">
+      <span class="log-ts">${formatTime(entry.ts)}</span>
+      <span class="log-src ${escapeHtml(entry.source)}">[${escapeHtml(entry.source.toUpperCase())}]</span>
+      <span class="log-msg ${escapeHtml(entry.level)}">${escapeHtml(entry.message)}</span>
+    </div>
+  `).join('');
+  if (el('chkAutoScroll').checked) box.scrollTop = box.scrollHeight;
+}
+
+// ==========================================
+// ARCHIVE VIEW (WITH MULTI-SELECT)
+// ==========================================
+function getFilteredArchived() {
+  const q = state.archiveSearch.trim().toLowerCase();
+  return state.archived.filter((a) => {
+    if (!q) return true;
+    return [a.title, a.conversationId, a.latestShortId, a.sourceInstanceName, a.folder].some((v) => String(v || '').toLowerCase().includes(q));
+  });
+}
+
+function renderArchiveView() {
+  el('archiveViewCount').textContent = `${state.archived.length} archived`;
+  const list = el('archiveList');
+  list.innerHTML = '';
+  const items = getFilteredArchived();
+
+  if (!items.length) {
+    list.innerHTML = `<div class="empty-inline">No archived conversations yet. Deleting an instance or archiving a chat preserves its context &amp; rollback snapshots here automatically.</div>`;
+    syncArchiveBulkBar();
+    return;
+  }
+
+  for (const item of items) {
+    const rid = item.latestShortId || item.latestCheckpointId || item.conversationId;
+    const targetOptions = state.instances.map((i) => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.name)} (:${i.port})</option>`).join('');
+    const latestCp = Array.isArray(item.checkpoints) && item.checkpoints.length ? item.checkpoints[0] : null;
+    const isChecked = state.selectedArchived.has(item.archiveId);
+
+    const card = document.createElement('article');
+    card.className = 'archive-card';
+    card.innerHTML = `
+      <div class="card-select-wrap">
+        ${state.archiveSelectMode ? `<input type="checkbox" class="card-chk chk-arch" ${isChecked ? 'checked' : ''} />` : ''}
+        <div style="flex:1; min-width:0;">
+          <div class="card-row-top">
+            <div class="card-main-col">
+              <div class="card-title-line">
+                ${rid ? `<span class="resume-id-chip">${escapeHtml(rid)}</span>` : ''}
+                <strong>${escapeHtml(item.title || item.conversationId)}</strong>
+                <span class="folder-tag" title="${escapeHtml(item.folder || '')}">${escapeHtml(folderLabel(item.folder))}</span>
+              </div>
+              <div class="card-meta">
+                <span>From: <strong>${escapeHtml(item.sourceInstanceName || 'Deleted Instance')}</strong></span>
+                <span>&middot;</span>
+                <span>${item.checkpointCount || 0} checkpoint${item.checkpointCount === 1 ? '' : 's'}</span>
+                <span>&middot;</span>
+                <span>Archived ${formatTime(item.archivedAt)}</span>
+              </div>
+              ${latestCp && latestCp.summaryPreview ? `<p class="card-summary">${escapeHtml(latestCp.summaryPreview)}</p>` : ''}
+            </div>
+            <div class="card-actions">
+              <button class="btn-calm btn-arch-preview">Preview MD</button>
+              <button class="btn-icon-trash btn-arch-del" title="Delete archived conversation">
+                <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+              </button>
+            </div>
+          </div>
+          <div class="archive-restore-bar">
+            <label class="checkbox-label" style="font-size:12px;">
+              <input type="checkbox" class="chk-arch-folder" checked /> Attach original folder if missing
+            </label>
+            <div class="inline-row">
+              <select class="select-input arch-target-select" style="width: 205px;" ${state.instances.length ? '' : 'disabled'}>
+                ${state.instances.length ? targetOptions : '<option value="">Create an instance first</option>'}
+              </select>
+              <button class="btn btn-primary btn-sm btn-arch-restore" ${state.instances.length ? '' : 'disabled'}>Restore</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    card.onclick = (e) => {
+      if (e.target.closest('button') || e.target.closest('input') || e.target.closest('select')) return;
+      if (state.archiveSelectMode) {
+        if (state.selectedArchived.has(item.archiveId)) state.selectedArchived.delete(item.archiveId);
+        else state.selectedArchived.add(item.archiveId);
+        renderArchiveView();
+        return;
+      }
+      openArchivePreview(item, latestCp);
+    };
+    const chkArch = card.querySelector('.chk-arch');
+    if (chkArch) {
+      chkArch.onchange = (e) => {
+        if (e.target.checked) state.selectedArchived.add(item.archiveId);
+        else state.selectedArchived.delete(item.archiveId);
+        syncArchiveBulkBar();
+      };
+    }
+    card.querySelector('.btn-arch-preview').onclick = (e) => { e.stopPropagation(); openArchivePreview(item, latestCp); };
+    card.querySelector('.btn-arch-restore').onclick = async (e) => {
+      e.stopPropagation();
+      const targetId = card.querySelector('.arch-target-select').value;
+      const addFolder = card.querySelector('.chk-arch-folder').checked;
+      if (!targetId) return;
+      try {
+        await window.bridgeApi.restoreArchivedConversation(item.archiveId, targetId, addFolder);
+        state.selectedArchived.delete(item.archiveId);
+        state.selectedId = targetId;
+        state.viewMode = 'instance';
+        state.activeTab = 'conversations';
+        state.archived = await window.bridgeApi.listArchivedConversations();
+        state.instances = await window.bridgeApi.listInstances();
+        syncTabButtons();
+        renderAll();
+        showToast(`Restored "${item.title}"`);
+      } catch (err) { showToast(`Restore failed: ${err.message}`, 'error'); }
+    };
+    card.querySelector('.btn-arch-del').onclick = (e) => {
+      e.stopPropagation();
+      openHistoryConfirmModal({
+        mode: 'delete-archive',
+        archiveId: item.archiveId,
+        title: 'Delete Archived Conversation?',
+        msg: `Permanently remove "${item.title}" and its archived snapshots?`
+      });
+    };
+    list.appendChild(card);
+  }
+  syncArchiveBulkBar();
+}
+
+function syncTabButtons() {
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.activeTab));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
+}
+
+function renderMainView() {
+  if (state.viewMode === 'archive') {
+    el('emptyState').classList.add('hidden');
+    el('instanceView').classList.add('hidden');
+    el('archiveView').classList.remove('hidden');
+    renderArchiveView();
+    return;
+  }
+
+  el('archiveView').classList.add('hidden');
+  const inst = getSelectedInstance();
+  if (!inst) {
+    el('emptyState').classList.add('hidden');
+    el('emptyState').classList.remove('hidden');
+    el('instanceView').classList.add('hidden');
+    return;
+  }
+
+  el('emptyState').classList.add('hidden');
+  el('instanceView').classList.remove('hidden');
+
+  renderHeaderAndConnection(inst);
+  renderApprovals(inst);
+  renderTunnelBanner(inst);
+  renderConversationsTab(inst);
+  renderIntelTab();
+  renderCommandsTab(inst);
+  renderLogsTab(inst);
+
+  const { convs } = getFilteredConversationsAndCheckpoints(inst);
+  el('tabBadgeConversations').textContent = String(convs.length);
+  el('tabBadgeCommands').textContent = String(inst.commands.length);
+  el('tabBadgeLogs').textContent = String(inst.logs.length);
 }
 
 function renderAll() {
   if (state.instances.length > 0 && !getSelectedInstance()) {
     state.selectedId = state.instances[0].id;
+    state.folderFilter = state.instances[0].projectDir;
   }
+  applyBrandingAndTheme();
+  syncSidebarLayout();
   renderSidebar();
   renderMainView();
+  renderRightSidebar();
 }
 
-// Modals
+// ==========================================
+// MODALS & SETTINGS
+// ==========================================
+function openConvModal(mode, inst, conv = null) {
+  state.convModalMode = { mode, instId: inst.id, convId: conv ? conv.id : null };
+  el('convModalTitle').textContent = mode === 'rename' ? 'Rename Conversation' : 'New Conversation';
+  el('convTitleInput').value = conv ? (conv.title || '') : '';
+  const folderRow = el('convFolderRow');
+  if (mode === 'rename') folderRow.classList.add('hidden');
+  else {
+    folderRow.classList.remove('hidden');
+    const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+    el('convFolderSelect').innerHTML = folders.map((f) => `<option value="${escapeHtml(f)}" ${f.toLowerCase() === inst.projectDir.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
+  }
+  el('convModal').classList.remove('hidden');
+  setTimeout(() => el('convTitleInput').focus(), 20);
+}
+
 function openDeleteModal(inst) {
   state.pendingDeleteId = inst.id;
   el('deleteTargetName').textContent = inst.name;
   el('deleteTargetPath').textContent = inst.projectDir;
   el('deleteModal').classList.remove('hidden');
-}
-
-function closeDeleteModal() {
-  state.pendingDeleteId = null;
-  el('deleteModal').classList.add('hidden');
-}
-
-function openRevertModal(id, filePath) {
-  state.pendingRevert = { id, filePath };
-  el('revertTargetPath').textContent = filePath;
-  el('revertModal').classList.remove('hidden');
 }
 
 function openHistoryConfirmModal(action) {
@@ -531,21 +1948,9 @@ function openHistoryConfirmModal(action) {
   el('historyConfirmModal').classList.remove('hidden');
 }
 
-function closeHistoryConfirmModal() {
-  state.pendingHistoryAction = null;
-  el('historyConfirmModal').classList.add('hidden');
-}
-
-function closeRevertModal() {
-  state.pendingRevert = null;
-  el('revertModal').classList.add('hidden');
-}
-
 function showRegenModal(info) {
-  // Avoid duplicates for the same instance
   state.regenNotifications = state.regenNotifications.filter((n) => n.instanceId !== info.instanceId);
   state.regenNotifications.push(info);
-
   const list = el('regenList');
   list.innerHTML = '';
   for (const item of state.regenNotifications) {
@@ -553,236 +1958,47 @@ function showRegenModal(info) {
     div.className = 'regen-item';
     div.innerHTML = `
       <div><strong>${escapeHtml(item.name)}</strong> <span class="muted">(${escapeHtml(item.projectDir)})</span></div>
-      <div class="muted" style="margin-top:4px;">Old: <code>${escapeHtml(item.oldUrl)}</code></div>
       <div class="regen-item-url">
         <input type="text" readonly value="${escapeHtml(item.mcpUrl)}" />
-        <button class="btn btn-primary btn-xs btn-copy-regen">Copy New Link</button>
+        <button class="btn btn-primary btn-xs btn-copy-regen">Copy Link</button>
       </div>
     `;
-    div.querySelector('.btn-copy-regen').onclick = async () => {
-      await window.bridgeApi.copyText(item.mcpUrl);
-      showToast(`Copied new MCP URL for "${item.name}"`);
-    };
+    div.querySelector('.btn-copy-regen').onclick = async () => { await window.bridgeApi.copyText(item.mcpUrl); showToast('Copied updated link'); };
     list.appendChild(div);
   }
   el('regenModal').classList.remove('hidden');
 }
 
-// Event Wiring
-async function handleAddFolder() {
-  const folderPath = await window.bridgeApi.pickFolder();
-  if (!folderPath) return;
-  try {
-    const created = await window.bridgeApi.addInstance({ projectDir: folderPath });
-    const idx = state.instances.findIndex((i) => i.id === created.id);
-    if (idx === -1) state.instances.push(created);
-    else state.instances[idx] = created;
-    state.selectedId = created.id;
-    renderAll();
-    showToast(`Added "${created.name}" on port ${created.port}`);
-  } catch (err) {
-    showToast(`Error: ${err.message}`);
-  }
+function switchSettingsTab(tabName) {
+  document.querySelectorAll('.modal-tab').forEach((b) => b.classList.toggle('active', b.dataset.stab === tabName));
+  document.querySelectorAll('.settings-pane').forEach((p) => p.classList.toggle('active', p.id === `stab-${tabName}`));
 }
 
-el('btnAddFolder').onclick = handleAddFolder;
-el('btnEmptyAdd').onclick = handleAddFolder;
-
-el('btnOpenFolder').onclick = () => {
-  const inst = getSelectedInstance();
-  if (inst) window.bridgeApi.openFolder(inst.projectDir);
-};
-
-el('btnAddWorkspaceFolder').onclick = async () => {
-  const inst = getSelectedInstance();
-  if (!inst) return;
-  const folder = await window.bridgeApi.pickFolder();
-  if (!folder) return;
-  await window.bridgeApi.addFolderToInstance(inst.id, folder);
-  showToast('Added workspace folder to instance');
-};
-
-el('btnToggleRun').onclick = async () => {
-  const inst = getSelectedInstance();
-  if (!inst) return;
-  const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
-  if (isRunning) {
-    await window.bridgeApi.stopInstance(inst.id);
-  } else {
-    await window.bridgeApi.startInstance(inst.id);
-  }
-};
-
-el('btnRestartTunnel').onclick = async () => {
-  const inst = getSelectedInstance();
-  if (!inst) return;
-  await window.bridgeApi.restartTunnel(inst.id);
-  showToast(inst.tunnelProvider === 'tailscale' ? 'Re-syncing Tailscale Funnel...' : 'Regenerating Cloudflare tunnel...');
-};
-
-el('btnCopyHeader').onclick = () => copyMcpUrl(getSelectedInstance());
-el('btnCopyUrlBox').onclick = () => copyMcpUrl(getSelectedInstance());
-
-el('btnDeleteHeader').onclick = () => {
-  const inst = getSelectedInstance();
-  if (inst) openDeleteModal(inst);
-};
-
-el('btnToggleToken').onclick = () => {
-  state.showToken = !state.showToken;
-  renderMainView();
-};
-
-el('approvalModeSelect').onchange = async (e) => {
-  const inst = getSelectedInstance();
-  if (!inst) return;
-  await window.bridgeApi.setApprovalMode(inst.id, e.target.value);
-};
-
-el('tunnelProviderSelect').onchange = async (e) => {
-  const inst = getSelectedInstance();
-  if (!inst) return;
-  await window.bridgeApi.setTunnelProvider(inst.id, e.target.value);
-  showToast(`Switched tunnel provider to ${e.target.value === 'tailscale' ? 'Tailscale Funnel' : 'Cloudflare'}`);
-};
-
-async function refreshTailscaleStatusUI() {
-  const box = el('tsStatusSummary');
-  box.innerHTML = '<strong>Status:</strong> <span class="muted">Checking Tailscale...</span>';
-  const st = await window.bridgeApi.checkTailscale();
-  if (!st.installed) {
-    box.innerHTML = `<strong>Status:</strong> <span style="color:var(--red)">Not Installed</span> — <span class="muted">${escapeHtml(st.error)}</span>`;
-    return;
-  }
-  if (!st.connected) {
-    box.innerHTML = `<strong>Status:</strong> <span style="color:var(--amber)">${escapeHtml(st.backendState)}</span> — <span class="muted">${escapeHtml(st.error)}</span>`;
-    return;
-  }
-  const httpsText = st.httpsEnabled ? 'HTTPS Ready' : 'Enable HTTPS Certs in Admin -> DNS';
-  box.innerHTML = `<strong>Status:</strong> <span style="color:var(--volt)">Connected</span> · <code>${escapeHtml(st.dnsName || 'no MagicDNS')}</code> · <span class="muted">${escapeHtml(httpsText)}</span>`;
-}
-
-function openTailscaleGuideModal() {
-  el('tailscaleGuideModal').classList.remove('hidden');
-  refreshTailscaleStatusUI();
-}
-
-el('btnTailscaleGuide').onclick = openTailscaleGuideModal;
-el('btnSettingsTailscaleGuide').onclick = openTailscaleGuideModal;
-el('btnCheckTailscale').onclick = refreshTailscaleStatusUI;
-el('btnGuideBrowseTs').onclick = async () => {
-  const picked = await window.bridgeApi.pickTailscaleExe();
-  if (!picked) return;
-  await window.bridgeApi.updateSettings({ tailscalePath: picked }, false);
-  el('setTailscalePath').value = picked;
-  showToast('Tailscale CLI path saved');
-  refreshTailscaleStatusUI();
-};
-el('btnBrowseTailscalePath').onclick = async () => {
-  const picked = await window.bridgeApi.pickTailscaleExe();
-  if (picked) el('setTailscalePath').value = picked;
-};
-el('btnClearTailscalePath').onclick = () => {
-  el('setTailscalePath').value = '';
-};
-el('btnCmdLogClose').onclick = () => {
-  state.activeCmdLog = null;
-  el('cmdLogModal').classList.add('hidden');
-};
-
-el('btnCmdLogCopy').onclick = async () => {
-  if (!state.activeCmdLog) return;
-  const inst = state.instances.find((i) => i.id === state.activeCmdLog.instId);
-  const cmd = inst && inst.commands.find((c) => c.id === state.activeCmdLog.cmdId);
-  if (!cmd) return;
-  await window.bridgeApi.copyText(formatCommandLogText(cmd));
-  showToast('Copied command log');
-};
-
-el('btnCmdLogStop').onclick = async () => {
-  if (!state.activeCmdLog) return;
-  await window.bridgeApi.stopCommand(state.activeCmdLog.instId, state.activeCmdLog.cmdId);
-  showToast('Stop signal sent to command');
-};
-
-el('btnCloseTsGuide').onclick = () => el('tailscaleGuideModal').classList.add('hidden');
-el('btnOpenTsDownload').onclick = () => window.bridgeApi.openExternal('https://tailscale.com/download');
-el('btnOpenTsDns').onclick = () => window.bridgeApi.openExternal('https://login.tailscale.com/admin/dns');
-
-el('btnClearLogs').onclick = async () => {
-  const inst = getSelectedInstance();
-  if (inst) await window.bridgeApi.clearLogs(inst.id);
-};
-
-el('btnCancelDelete').onclick = closeDeleteModal;
-el('btnConfirmDelete').onclick = async () => {
-  const id = state.pendingDeleteId;
-  closeDeleteModal();
-  if (!id) return;
-  await window.bridgeApi.deleteInstance(id);
-  state.instances = state.instances.filter((i) => i.id !== id);
-  if (state.selectedId === id) {
-    state.selectedId = state.instances[0]?.id || null;
-  }
-  renderAll();
-  showToast('Instance deleted');
-};
-
-el('btnClearHistory').onclick = () => {
-  const inst = getSelectedInstance();
-  if (!inst || !inst.history.length) return;
-  openHistoryConfirmModal({
-    mode: 'clear',
-    instId: inst.id,
-    title: 'Clear All Rollback History?',
-    msg: `Delete all ${inst.history.length} saved rollback history entries for "${inst.name}"? This cannot be undone.`
-  });
-};
-
-el('btnCancelHistoryConfirm').onclick = closeHistoryConfirmModal;
-el('btnDoHistoryConfirm').onclick = async () => {
-  const act = state.pendingHistoryAction;
-  closeHistoryConfirmModal();
-  if (!act) return;
-  if (act.mode === 'delete') {
-    await window.bridgeApi.deleteHistoryEntry(act.instId, act.entryId);
-    showToast('Deleted history entry');
-  } else if (act.mode === 'clear') {
-    await window.bridgeApi.clearHistory(act.instId);
-    showToast('Cleared rollback history');
-  } else if (act.mode === 'rollback-conv') {
-    const res = await window.bridgeApi.rollbackConversation(act.instId, act.convId, act.toStepIndex || 0);
-    if (res && res.ok) {
-      showToast(`Rolled back ${res.revertedCount} step(s)`);
-    } else {
-      showToast(`Rollback failed: ${(res && res.error) || 'Unknown error'}`);
-    }
-  } else if (act.mode === 'delete-conv') {
-    await window.bridgeApi.deleteConversation(act.instId, act.convId);
-    showToast('Deleted conversation record');
-  }
-};
-
-el('btnCancelRevert').onclick = closeRevertModal;
-el('btnConfirmRevert').onclick = async () => {
-  const req = state.pendingRevert;
-  closeRevertModal();
-  if (!req) return;
-  const res = await window.bridgeApi.revertFile(req.id, req.filePath);
-  if (res && res.ok) {
-    showToast(`Rolled back ${req.filePath}`);
-  } else {
-    showToast(`Rollback failed: ${(res && res.error) || 'Unknown error'}`);
-  }
-};
-
-el('btnCloseRegen').onclick = () => {
-  state.regenNotifications = [];
-  el('regenModal').classList.add('hidden');
-};
-
-el('btnOpenSettings').onclick = async () => {
+async function openSettingsModal(initialTab = 'branding') {
   const s = await window.bridgeApi.getSettings();
+  state.settings = { ...state.settings, ...s };
+  state.pendingBrandIcon = s.brandIcon || '';
+
+  el('setBrandTitle').value = s.brandTitle || 'VizBridge';
+  el('setBrandTitlePreview').textContent = s.brandTitle || 'VizBridge';
+  el('setBrandIconPreview').src = s.brandIcon || s.effectiveBrandIcon || '../images/vizbridge_logo.svg';
+  el('setTheme').value = s.theme || 'dark';
+  const curScale = Number(s.uiScale) || 100;
+  if (el('setUiScale')) {
+    el('setUiScale').value = String(curScale);
+    el('setUiScaleValue').textContent = `${curScale}%`;
+  }
+
+  el('setContextBudget').value = s.contextBudgetTokens ?? 512000;
+  el('setContextWarnPct').value = s.contextWarnPct ?? 70;
+  el('setContextUrgentPct').value = s.contextUrgentPct ?? 90;
+  el('setContextIdleReset').value = s.contextIdleResetMin ?? 60;
+  el('setContextImageTokens').value = s.contextImageTokens ?? 1000;
+  el('setListDirMax').value = s.listDirMaxPerFolder ?? 25;
+  el('setExtraSkillDirs').value = Array.isArray(s.extraSkillDirs) ? s.extraSkillDirs.join('\n') : '';
+  el('setAppInstructions').value = s.appSystemInstructions || '';
+  el('chkRelaxedToolHints').checked = Boolean(s.relaxedToolHints);
+
   el('setDefaultTunnelProvider').value = s.defaultTunnelProvider || 'cloudflare';
   el('setTailscalePath').value = s.tailscalePath || '';
   el('setDefaultMode').value = s.defaultApprovalMode || 'default';
@@ -797,15 +2013,368 @@ el('btnOpenSettings').onclick = async () => {
   el('chkNotifyRegen').checked = s.notifyLinkRegen !== false;
   el('chkMinimizeToTray').checked = Boolean(s.minimizeToTray);
   el('chkApplyModeExisting').checked = false;
+
+  switchSettingsTab(initialTab);
   el('settingsModal').classList.remove('hidden');
+}
+
+// ==========================================
+// EVENT WIRING
+// ==========================================
+async function handleAddFolder() {
+  const folderPath = await window.bridgeApi.pickFolder();
+  if (!folderPath) return;
+  try {
+    const created = await window.bridgeApi.addInstance({ projectDir: folderPath });
+    const idx = state.instances.findIndex((i) => i.id === created.id);
+    if (idx === -1) state.instances.push(created);
+    else state.instances[idx] = created;
+    state.viewMode = 'instance';
+    state.selectedId = created.id;
+    state.folderFilter = created.projectDir;
+    clearConvSelections();
+    renderAll();
+    refreshWorkspaceIntel(created.projectDir);
+    showToast(`Created "${created.name}" on port :${created.port}`);
+  } catch (err) { showToast(`Error: ${err.message}`, 'error'); }
+}
+
+async function attachFolderToSelected() {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  const folder = await window.bridgeApi.pickFolder();
+  if (!folder) return;
+  await window.bridgeApi.addFolderToInstance(inst.id, folder);
+  showToast(`Attached "${folderLabel(folder)}"`);
+}
+
+el('btnAddFolder').onclick = handleAddFolder;
+el('btnEmptyAdd').onclick = handleAddFolder;
+el('btnAddWorkspaceFolder').onclick = attachFolderToSelected;
+el('btnMenuAttachFolder').onclick = () => { closeAllDropdowns(); attachFolderToSelected(); };
+
+el('btnToggleLeft').onclick = () => toggleLeftSidebar();
+el('btnToggleLeftArch').onclick = () => toggleLeftSidebar();
+el('btnToggleRight').onclick = () => toggleRightSidebar();
+el('btnToggleRightArch').onclick = () => toggleRightSidebar();
+el('btnCloseRightSidebar').onclick = () => toggleRightSidebar(true);
+
+el('rightSubTabs').querySelectorAll('.rsub-btn').forEach((btn) => {
+  btn.onclick = async () => {
+    state.rightTab = btn.dataset.rtab;
+    if (state.rightTab === 'changes' && state.rightPreview && state.rightPreview.kind === 'conv') {
+      const inst = getSelectedInstance();
+      const liveConv = inst && (inst.conversations || []).find((c) => c.id === state.rightPreview.id) || state.rightPreview.data;
+      await ensureLatestStepExpanded(state.rightPreview.instId, liveConv);
+    }
+    renderRightSidebar();
+  };
+});
+
+el('btnQuickTheme').onclick = async () => {
+  const cur = resolveThemeMode(state.settings.theme);
+  const next = cur === 'dark' ? 'light' : 'dark';
+  const updated = await window.bridgeApi.updateSettings({ theme: next }, false);
+  state.settings = { ...state.settings, ...updated };
+  applyBrandingAndTheme();
+  showToast(next === 'dark' ? 'Switched to Night Mode' : 'Switched to Day Mode', 'info');
 };
 
+el('btnHeaderOverflow').onclick = (e) => {
+  e.stopPropagation();
+  const menu = el('headerOverflowMenu');
+  const wasHidden = menu.classList.contains('hidden');
+  closeAllDropdowns();
+  if (wasHidden) menu.classList.remove('hidden');
+};
+el('headerOverflowMenu').onclick = (e) => e.stopPropagation();
+el('btnMenuContextSettings').onclick = () => { closeAllDropdowns(); openSettingsModal('context'); };
+el('btnMenuResetContext').onclick = async () => {
+  closeAllDropdowns();
+  const i = getSelectedInstance();
+  if (i) { await window.bridgeApi.resetContextMeter(i.id); showToast('Context counter reset to 0', 'info'); }
+};
+el('btnDeleteHeader').onclick = () => { closeAllDropdowns(); const i = getSelectedInstance(); if (i) openDeleteModal(i); };
+
+el('btnToggleConnConfig').onclick = () => { state.connExpanded = !state.connExpanded; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
+el('summaryApprovalBadge').onclick = () => { state.connExpanded = true; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
+el('btnToggleEndpointMask').onclick = () => { state.endpointRevealed = !state.endpointRevealed; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
+el('btnCopyAuthToken').onclick = async () => { const i = getSelectedInstance(); if (i && i.authToken) { await window.bridgeApi.copyText(i.authToken); showToast('Auth token copied'); } };
+
+el('btnOpenFolder').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openFolder(i.projectDir); };
+el('btnOpenTerminal').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openTerminal(i.projectDir); };
+el('btnOpenVscode').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openVscode(i.projectDir); };
+
+el('btnOpenArchive').onclick = async () => { state.archived = await window.bridgeApi.listArchivedConversations(); state.viewMode = 'archive'; renderAll(); };
+el('btnBackToInstances').onclick = () => { state.viewMode = 'instance'; renderAll(); };
+el('archiveSearchInput').oninput = (e) => { state.archiveSearch = e.target.value; renderArchiveView(); };
+el('convSearchInput').oninput = (e) => { state.convSearch = e.target.value; const i = getSelectedInstance(); if (i) renderConversationsTab(i); };
+el('btnDismissChatsNotice').onclick = () => { state.dismissedEmptyNotice = true; el('emptyChatsNotice').classList.add('hidden'); };
+
+// Multi-select Conversations & Checkpoints bulk controls
+el('btnSelectConvMode').onclick = () => {
+  state.convSelectMode = !state.convSelectMode;
+  if (!state.convSelectMode) clearConvSelections(true);
+  else syncConvBulkBar();
+  const i = getSelectedInstance();
+  if (i) renderConversationsTab(i);
+};
+el('btnSelectAllConv').onclick = () => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  const { convs, cps } = getFilteredConversationsAndCheckpoints(inst);
+  const visibleTotal = convs.length + cps.length;
+  const curTotal = state.selectedConvs.size + state.selectedCheckpoints.size;
+  if (visibleTotal > 0 && curTotal >= visibleTotal) {
+    state.selectedConvs.clear();
+    state.selectedCheckpoints.clear();
+  } else {
+    for (const c of convs) state.selectedConvs.add(c.id);
+    for (const cp of cps) state.selectedCheckpoints.set(cp.id, { checkpointId: cp.id, folderPath: cp.folder || inst.projectDir });
+  }
+  renderConversationsTab(inst);
+};
+el('btnClearConvSel').onclick = () => { clearConvSelections(false); const i = getSelectedInstance(); if (i) renderConversationsTab(i); };
+el('btnDoneConvSel').onclick = () => { clearConvSelections(true); const i = getSelectedInstance(); if (i) renderConversationsTab(i); };
+el('btnBulkArchiveConv').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst || !state.selectedConvs.size) return;
+  const ids = Array.from(state.selectedConvs);
+  const res = await window.bridgeApi.bulkArchiveConversations(inst.id, ids);
+  clearConvSelections(true);
+  showToast(`Archived ${res.archived || ids.length} conversation(s)`, 'info');
+};
+el('btnBulkDeleteConv').onclick = () => {
+  const inst = getSelectedInstance();
+  const total = state.selectedConvs.size + state.selectedCheckpoints.size;
+  if (!inst || !total) return;
+  openHistoryConfirmModal({
+    mode: 'bulk-delete-conv',
+    instId: inst.id,
+    convIds: Array.from(state.selectedConvs),
+    checkpointRefs: Array.from(state.selectedCheckpoints.values()),
+    title: `Delete ${total} Selected Item(s)?`,
+    msg: `Permanently delete ${state.selectedConvs.size} conversation(s) and ${state.selectedCheckpoints.size} checkpoint(s)?`
+  });
+};
+
+// Multi-select Rules & Skills bulk controls
+el('btnSelectIntelMode').onclick = () => {
+  state.intelSelectMode = !state.intelSelectMode;
+  if (!state.intelSelectMode) clearIntelSelections(true);
+  else syncIntelBulkBar();
+  renderIntelTab();
+};
+el('btnSelectAllIntel').onclick = () => {
+  const inst = getSelectedInstance();
+  const instrs = inst && Array.isArray(inst.customInstructions) ? inst.customInstructions : [];
+  const rules = state.intelCache.rules || [];
+  const skills = state.intelCache.skills || [];
+  const visibleTotal = instrs.length + rules.length + skills.length;
+  const curTotal = state.selectedInstructions.size + state.selectedRules.size + state.selectedSkills.size;
+  if (visibleTotal > 0 && curTotal >= visibleTotal) {
+    state.selectedInstructions.clear();
+    state.selectedRules.clear();
+    state.selectedSkills.clear();
+  } else {
+    for (const item of instrs) state.selectedInstructions.add(item.id);
+    for (const r of rules) state.selectedRules.add(String(r.filePath || '').toLowerCase());
+    for (const sk of skills) state.selectedSkills.add(String(sk.id || '').toLowerCase());
+  }
+  renderIntelTab();
+};
+el('btnClearIntelSel').onclick = () => { clearIntelSelections(false); renderIntelTab(); };
+el('btnDoneIntelSel').onclick = () => { clearIntelSelections(true); renderIntelTab(); };
+async function runBulkIntelToggle(enabled) {
+  const inst = getSelectedInstance();
+  const total = state.selectedInstructions.size + state.selectedRules.size + state.selectedSkills.size;
+  if (!total) return;
+  const res = await window.bridgeApi.bulkSetIntelEnabled(inst ? inst.id : null, {
+    instructionIds: Array.from(state.selectedInstructions),
+    rulePaths: Array.from(state.selectedRules),
+    skillIds: Array.from(state.selectedSkills),
+    enabled
+  });
+  if (res && res.settings) state.settings = { ...state.settings, ...res.settings };
+  clearIntelSelections(true);
+  renderIntelTab();
+  showToast(`${enabled ? 'Enabled' : 'Disabled'} ${total} selected item(s)`, 'info');
+}
+el('btnBulkEnableIntel').onclick = () => runBulkIntelToggle(true);
+el('btnBulkDisableIntel').onclick = () => runBulkIntelToggle(false);
+el('btnBulkDeleteIntel').onclick = () => {
+  const inst = getSelectedInstance();
+  if (!inst || !state.selectedInstructions.size) return;
+  openHistoryConfirmModal({
+    mode: 'bulk-delete-intel',
+    instId: inst.id,
+    instructionIds: Array.from(state.selectedInstructions),
+    title: `Delete ${state.selectedInstructions.size} Instruction(s)?`,
+    msg: `Permanently delete ${state.selectedInstructions.size} selected instance instruction(s)? (Rule files and skills on disk are not deleted.)`
+  });
+};
+
+// Multi-select Archive bulk controls
+el('btnSelectArchiveMode').onclick = () => {
+  state.archiveSelectMode = !state.archiveSelectMode;
+  if (!state.archiveSelectMode) clearArchiveSelections(true);
+  else syncArchiveBulkBar();
+  renderArchiveView();
+};
+el('btnSelectAllArchive').onclick = () => {
+  const items = getFilteredArchived();
+  if (items.length > 0 && state.selectedArchived.size >= items.length) state.selectedArchived.clear();
+  else { for (const a of items) state.selectedArchived.add(a.archiveId); }
+  renderArchiveView();
+};
+el('btnClearArchiveSel').onclick = () => { clearArchiveSelections(false); renderArchiveView(); };
+el('btnDoneArchiveSel').onclick = () => { clearArchiveSelections(true); renderArchiveView(); };
+el('btnBulkRestoreArchive').onclick = async () => {
+  const targetId = el('bulkArchiveRestoreTarget').value;
+  if (!targetId || !state.selectedArchived.size) return;
+  const ids = Array.from(state.selectedArchived);
+  const res = await window.bridgeApi.bulkRestoreArchived(ids, targetId, true);
+  clearArchiveSelections(true);
+  state.archived = await window.bridgeApi.listArchivedConversations();
+  state.instances = await window.bridgeApi.listInstances();
+  renderAll();
+  showToast(`Restored ${res.restored || ids.length} conversation(s)`);
+};
+el('btnBulkDeleteArchive').onclick = () => {
+  if (!state.selectedArchived.size) return;
+  openHistoryConfirmModal({
+    mode: 'bulk-delete-archive',
+    archiveIds: Array.from(state.selectedArchived),
+    title: `Delete ${state.selectedArchived.size} Archived Chat(s)?`,
+    msg: `Permanently delete ${state.selectedArchived.size} selected archived conversation(s) and their saved checkpoints?`
+  });
+};
+
+// Instance & App System Instructions
+el('btnOpenAppInstructionsQuick').onclick = () => openSettingsModal('instructions');
+el('btnAddInstInstruction').onclick = () => { const i = getSelectedInstance(); if (i) openInstInstructionModal(i, null); };
+el('btnCancelInstInstr').onclick = () => el('instInstructionModal').classList.add('hidden');
+el('btnSaveInstInstr').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  const title = el('instInstrTitle').value.trim();
+  const content = el('instInstrContent').value.trim();
+  if (!content) { showToast('Please enter instruction text', 'error'); return; }
+  await window.bridgeApi.saveInstanceInstruction(inst.id, {
+    id: state.instInstrEditId || undefined,
+    title: title || 'Custom Instruction',
+    targetFolder: el('instInstrFolder').value || 'all',
+    enabled: el('instInstrEnabled').checked,
+    content
+  });
+  el('instInstructionModal').classList.add('hidden');
+  state.instInstrEditId = null;
+  showToast('Instance instruction saved & pushed live');
+};
+
+// Rules & Skills
+el('btnRefreshIntel').onclick = () => { const i = getSelectedInstance(); if (i) { refreshIntelForCurrentFilter(i); showToast('Refreshed rules & skills', 'info'); } };
+el('btnEditRules').onclick = () => {
+  const existing = (state.intelCache.rules || [])[0];
+  openRuleEditorModal(existing ? existing.name : 'AGENTS.md', existing ? existing.content : '');
+};
+el('btnCancelRuleModal').onclick = () => el('ruleEditorModal').classList.add('hidden');
+el('btnSaveRuleModal').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  const fileName = el('ruleFileSelect').value;
+  const content = el('ruleContentInput').value;
+  await window.bridgeApi.saveRuleFile(inst.projectDir, fileName, content);
+  el('ruleEditorModal').classList.add('hidden');
+  await refreshIntelForCurrentFilter(inst);
+  showToast(`Saved ${fileName} (auto-loaded by MCP)`);
+};
+
+el('btnToggleLegacyHistory').onclick = () => {
+  state.showLegacyHistory = !state.showLegacyHistory;
+  const i = getSelectedInstance();
+  if (i) renderConversationsTab(i);
+};
+
+document.querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.onclick = () => {
+    state.activeSegment = btn.dataset.seg;
+    document.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    const inst = getSelectedInstance();
+    if (inst) renderConversationsTab(inst);
+  };
+});
+
+el('btnNewConversation').onclick = () => { const inst = getSelectedInstance(); if (inst) openConvModal('create', inst); };
+el('btnCancelConvModal').onclick = () => el('convModal').classList.add('hidden');
+el('btnSaveConvModal').onclick = async () => {
+  const m = state.convModalMode;
+  if (!m) return;
+  const title = el('convTitleInput').value.trim();
+  if (!title) { showToast('Please enter a conversation title', 'error'); return; }
+  el('convModal').classList.add('hidden');
+  if (m.mode === 'rename') {
+    await window.bridgeApi.renameConversation(m.instId, m.convId, title);
+    showToast('Conversation renamed');
+  } else {
+    const folder = el('convFolderSelect').value;
+    const created = await window.bridgeApi.createConversation(m.instId, title, folder);
+    if (created && created.id) await window.bridgeApi.pinConversation(m.instId, created.id);
+    showToast(`Created & pinned "${title}"`);
+  }
+};
+
+el('btnResetContextMeter').onclick = async () => { const i = getSelectedInstance(); if (i) { await window.bridgeApi.resetContextMeter(i.id); showToast('Context counter reset to 0', 'info'); } };
+el('btnOpenContextSettingsQuick').onclick = () => openSettingsModal('context');
+el('btnOpenSettings').onclick = () => openSettingsModal('branding');
 el('btnCancelSettings').onclick = () => {
+  applyUiScale(state.settings.uiScale ?? 100);
   el('settingsModal').classList.add('hidden');
 };
+document.querySelectorAll('.modal-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
+el('setBrandTitle').oninput = (e) => { el('setBrandTitlePreview').textContent = e.target.value.trim() || 'VizBridge'; };
+if (el('setUiScale')) {
+  el('setUiScale').oninput = (e) => {
+    const val = Number(e.target.value) || 100;
+    el('setUiScaleValue').textContent = `${val}%`;
+    applyUiScale(val);
+  };
+}
+if (el('btnResetUiScale')) {
+  el('btnResetUiScale').onclick = () => {
+    el('setUiScale').value = '100';
+    el('setUiScaleValue').textContent = '100%';
+    applyUiScale(100);
+  };
+}
+
+el('btnPickBrandIcon').onclick = async () => {
+  try {
+    const uri = await window.bridgeApi.pickBrandIcon();
+    if (!uri) return;
+    state.pendingBrandIcon = uri;
+    el('setBrandIconPreview').src = uri;
+  } catch (err) { showToast(err.message || 'Could not load icon', 'error'); }
+};
+el('btnResetBrandIcon').onclick = () => { state.pendingBrandIcon = ''; el('setBrandIconPreview').src = '../images/vizbridge_logo.svg'; };
+document.querySelectorAll('.ctx-budget-preset').forEach((btn) => { btn.onclick = () => { el('setContextBudget').value = btn.dataset.val; }; });
 
 el('btnSaveSettings').onclick = async () => {
+  const extraSkillDirs = el('setExtraSkillDirs').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   const patch = {
+    brandTitle: el('setBrandTitle').value.trim() || 'VizBridge',
+    brandIcon: state.pendingBrandIcon,
+    theme: el('setTheme').value,
+    uiScale: Math.min(130, Math.max(85, Number(el('setUiScale')?.value) || 100)),
+    contextBudgetTokens: Math.max(0, Number(el('setContextBudget').value) || 0),
+    contextWarnPct: Number(el('setContextWarnPct').value) || 70,
+    contextUrgentPct: Number(el('setContextUrgentPct').value) || 90,
+    contextIdleResetMin: Math.max(0, Number(el('setContextIdleReset').value) || 0),
+    contextImageTokens: Math.max(0, Number(el('setContextImageTokens').value) || 0),
+    listDirMaxPerFolder: Math.max(0, Number(el('setListDirMax').value) || 0),
+    extraSkillDirs,
+    appSystemInstructions: el('setAppInstructions').value || '',
+    relaxedToolHints: el('chkRelaxedToolHints').checked,
     defaultTunnelProvider: el('setDefaultTunnelProvider').value,
     tailscalePath: el('setTailscalePath').value.trim(),
     defaultApprovalMode: el('setDefaultMode').value,
@@ -821,16 +2390,161 @@ el('btnSaveSettings').onclick = async () => {
     minimizeToTray: el('chkMinimizeToTray').checked
   };
   const applyExisting = el('chkApplyModeExisting').checked;
-  await window.bridgeApi.updateSettings(patch, applyExisting);
+  const updated = await window.bridgeApi.updateSettings(patch, applyExisting);
+  state.settings = { ...state.settings, ...updated };
   el('settingsModal').classList.add('hidden');
-  showToast(applyExisting ? 'Settings saved & mode applied to all instances' : 'Settings saved');
+  renderAll();
+  const inst = getSelectedInstance();
+  if (inst) refreshIntelForCurrentFilter(inst);
+  showToast('Settings saved & applied live');
 };
+
+el('btnToggleRun').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
+  if (isRunning) await window.bridgeApi.stopInstance(inst.id);
+  else await window.bridgeApi.startInstance(inst.id);
+};
+el('btnRestartTunnel').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst) return;
+  el('resyncIcon').classList.add('spin');
+  setTimeout(() => el('resyncIcon').classList.remove('spin'), 750);
+  await window.bridgeApi.restartTunnel(inst.id);
+  showToast(inst.tunnelProvider === 'tailscale' ? 'Re-syncing Tailscale Funnel…' : 'Refreshing Cloudflare tunnel…', 'info');
+};
+
+el('btnCopyHeader').onclick = () => copyMcpUrl(getSelectedInstance());
+el('btnCopySummaryUrl').onclick = () => copyMcpUrl(getSelectedInstance());
+el('btnCopyUrlBox').onclick = () => copyMcpUrl(getSelectedInstance());
+el('btnToggleToken').onclick = () => { state.showToken = !state.showToken; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
+el('approvalModeSelect').onchange = async (e) => { const i = getSelectedInstance(); if (i) await window.bridgeApi.setApprovalMode(i.id, e.target.value); };
+el('tunnelProviderSelect').onchange = async (e) => {
+  const i = getSelectedInstance();
+  if (!i) return;
+  await window.bridgeApi.setTunnelProvider(i.id, e.target.value);
+  showToast(`Tunnel provider switched to ${e.target.value === 'tailscale' ? 'Tailscale Funnel' : 'Cloudflare'}`);
+};
+
+async function refreshTailscaleStatusUI() {
+  const box = el('tsStatusSummary');
+  box.innerHTML = '<strong>Status:</strong> <span class="muted">Checking Tailscale…</span>';
+  const st = await window.bridgeApi.checkTailscale();
+  if (!st.installed) { box.innerHTML = `<strong>Status:</strong> <span style="color:var(--red)">Not Installed</span> — <span class="muted">${escapeHtml(st.error)}</span>`; return; }
+  if (!st.connected) { box.innerHTML = `<strong>Status:</strong> <span style="color:var(--amber)">${escapeHtml(st.backendState)}</span> — <span class="muted">${escapeHtml(st.error)}</span>`; return; }
+  const httpsText = st.httpsEnabled ? 'HTTPS Ready' : 'Enable HTTPS Certs in Admin → DNS';
+  box.innerHTML = `<strong>Status:</strong> <span style="color:var(--green)">Connected</span> · <code>${escapeHtml(st.dnsName || 'no MagicDNS')}</code> · <span class="muted">${escapeHtml(httpsText)}</span>`;
+}
+function openTailscaleGuideModal() { el('tailscaleGuideModal').classList.remove('hidden'); refreshTailscaleStatusUI(); }
+el('btnTailscaleGuide').onclick = openTailscaleGuideModal;
+el('btnSettingsTailscaleGuide').onclick = openTailscaleGuideModal;
+el('btnCheckTailscale').onclick = refreshTailscaleStatusUI;
+el('btnGuideBrowseTs').onclick = async () => {
+  const picked = await window.bridgeApi.pickTailscaleExe();
+  if (!picked) return;
+  await window.bridgeApi.updateSettings({ tailscalePath: picked }, false);
+  el('setTailscalePath').value = picked;
+  showToast('Tailscale CLI path saved');
+  refreshTailscaleStatusUI();
+};
+el('btnBrowseTailscalePath').onclick = async () => { const picked = await window.bridgeApi.pickTailscaleExe(); if (picked) el('setTailscalePath').value = picked; };
+el('btnClearTailscalePath').onclick = () => { el('setTailscalePath').value = ''; };
+el('btnCloseTsGuide').onclick = () => el('tailscaleGuideModal').classList.add('hidden');
+el('btnOpenTsDownload').onclick = () => window.bridgeApi.openExternal('https://tailscale.com/download');
+el('btnOpenTsDns').onclick = () => window.bridgeApi.openExternal('https://login.tailscale.com/admin/dns');
+
+el('btnCmdLogClose').onclick = () => { state.activeCmdLog = null; el('cmdLogModal').classList.add('hidden'); };
+el('btnCmdLogCopy').onclick = async () => {
+  if (!state.activeCmdLog) return;
+  const inst = state.instances.find((i) => i.id === state.activeCmdLog.instId);
+  const cmd = inst && inst.commands.find((c) => c.id === state.activeCmdLog.cmdId);
+  if (cmd) { await window.bridgeApi.copyText(formatCommandLogText(cmd)); showToast('Copied command log'); }
+};
+el('btnCmdLogStop').onclick = async () => { if (state.activeCmdLog) { await window.bridgeApi.stopCommand(state.activeCmdLog.instId, state.activeCmdLog.cmdId); showToast('Stop signal sent', 'info'); } };
+
+el('btnCopyAllLogs').onclick = async () => {
+  const inst = getSelectedInstance();
+  if (!inst || !inst.logs.length) return;
+  await window.bridgeApi.copyText(inst.logs.map((l) => `[${formatTime(l.ts)}] [${l.source.toUpperCase()}] ${l.message}`).join('\n'));
+  showToast('Copied all logs');
+};
+el('btnClearLogs').onclick = async () => { const i = getSelectedInstance(); if (i) await window.bridgeApi.clearLogs(i.id); };
+
+el('btnCancelDelete').onclick = () => { state.pendingDeleteId = null; el('deleteModal').classList.add('hidden'); };
+el('btnConfirmDelete').onclick = async () => {
+  const id = state.pendingDeleteId;
+  state.pendingDeleteId = null;
+  el('deleteModal').classList.add('hidden');
+  if (!id) return;
+  await window.bridgeApi.deleteInstance(id);
+  state.instances = state.instances.filter((i) => i.id !== id);
+  if (state.selectedId === id) {
+    state.selectedId = state.instances[0]?.id || null;
+    state.folderFilter = state.instances[0]?.projectDir || 'all';
+  }
+  state.archived = await window.bridgeApi.listArchivedConversations();
+  renderAll();
+  showToast('Instance deleted — conversations archived', 'info');
+};
+
+el('btnClearHistory').onclick = () => {
+  const inst = getSelectedInstance();
+  if (!inst || !inst.history.length) return;
+  openHistoryConfirmModal({ mode: 'clear', instId: inst.id, title: 'Clear Legacy File Activity?', msg: `Delete all ${inst.history.length} legacy file change records?` });
+};
+
+el('btnCancelHistoryConfirm').onclick = () => { state.pendingHistoryAction = null; el('historyConfirmModal').classList.add('hidden'); };
+el('btnDoHistoryConfirm').onclick = async () => {
+  const act = state.pendingHistoryAction;
+  state.pendingHistoryAction = null;
+  el('historyConfirmModal').classList.add('hidden');
+  if (!act) return;
+  if (act.mode === 'clear') {
+    await window.bridgeApi.clearHistory(act.instId);
+    showToast('Cleared legacy activity', 'info');
+  } else if (act.mode === 'rollback-conv') {
+    const res = await window.bridgeApi.rollbackConversation(act.instId, act.convId, act.toStepIndex || 0);
+    showToast(res && res.ok ? `Rolled back ${res.revertedCount} step(s)` : `Rollback failed: ${(res && res.error) || 'Unknown error'}`, res && res.ok ? 'success' : 'error');
+  } else if (act.mode === 'delete-cp') {
+    await window.bridgeApi.deleteCheckpoint(act.instId, act.folderPath, act.checkpointId);
+    if (state.rightPreview && state.rightPreview.id === act.checkpointId) state.rightPreview = null;
+    renderRightSidebar();
+    showToast('Deleted checkpoint', 'info');
+  } else if (act.mode === 'delete-archive') {
+    await window.bridgeApi.deleteArchivedConversation(act.archiveId);
+    state.selectedArchived.delete(act.archiveId);
+    state.archived = await window.bridgeApi.listArchivedConversations();
+    renderAll();
+    showToast('Archived conversation removed', 'info');
+  } else if (act.mode === 'bulk-delete-conv') {
+    const res = await window.bridgeApi.bulkDeleteConversations(act.instId, act.convIds, act.checkpointRefs);
+    clearConvSelections(true);
+    showToast(`Deleted ${(res.deletedConvs || 0) + (res.deletedCps || 0)} item(s)`, 'info');
+  } else if (act.mode === 'bulk-delete-intel') {
+    const res = await window.bridgeApi.bulkDeleteInstructions(act.instId, act.instructionIds);
+    clearIntelSelections(true);
+    renderIntelTab();
+    showToast(`Deleted ${res.deleted || 0} instruction(s)`, 'info');
+  } else if (act.mode === 'bulk-delete-archive') {
+    const res = await window.bridgeApi.bulkDeleteArchived(act.archiveIds);
+    clearArchiveSelections(true);
+    state.archived = await window.bridgeApi.listArchivedConversations();
+    renderAll();
+    showToast(`Deleted ${res.deleted || 0} archived item(s)`, 'info');
+  }
+};
+
+el('btnCloseRegen').onclick = () => { state.regenNotifications = []; el('regenModal').classList.add('hidden'); };
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.onclick = () => {
     state.activeTab = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
+    syncTabButtons();
+    if (state.activeTab === 'intel') {
+      const i = getSelectedInstance();
+      if (i) refreshIntelForCurrentFilter(i);
+    }
   };
 });
 
@@ -843,134 +2557,28 @@ document.querySelectorAll('.filter-btn').forEach((btn) => {
   };
 });
 
-// IPC Subscriptions
-window.bridgeApi.onInstanceUpdated((updated) => {
-  const idx = state.instances.findIndex((i) => i.id === updated.id);
-  if (idx === -1) state.instances.push(updated);
-  else state.instances[idx] = updated;
-  renderAll();
-});
-
-window.bridgeApi.onInstanceLog(({ instanceId, entry }) => {
-  const inst = state.instances.find((i) => i.id === instanceId);
-  if (!inst) return;
-  inst.logs.push(entry);
-  if (inst.logs.length > 500) inst.logs.shift();
-  if (state.selectedId === instanceId) {
-    el('tabBadgeLogs').textContent = String(inst.logs.length);
-    if (state.activeTab === 'logs') renderLogsTab(inst);
-  }
-});
-
-window.bridgeApi.onInstanceDeleted((id) => {
-  state.instances = state.instances.filter((i) => i.id !== id);
-  if (state.selectedId === id) state.selectedId = state.instances[0]?.id || null;
-  renderAll();
-});
-
-window.bridgeApi.onLinkRegenerated((info) => {
-  showRegenModal(info);
-});
-
-window.bridgeApi.onGlobalStatus((msg) => {
-  const bar = el('globalStatusBar');
-  if (!msg) {
-    bar.classList.add('hidden');
-  } else {
-    bar.textContent = msg;
-    bar.classList.remove('hidden');
-  }
-});
-
-// Initial Load
-(async () => {
-  state.instances = await window.bridgeApi.listInstances();
-  if (state.instances.length > 0) {
-    state.selectedId = state.instances[0].id;
-  }
-  renderAll();
-})();
-
-// ==========================================
-// External MCPs & Local LLM Hub Modal
-// ==========================================
+// External MCPs Hub
 let extMcpsCache = [];
 let editingExtIndex = -1;
-
 const EXT_PRESETS = {
-  llamacpp: {
-    name: 'llama.cpp Server',
-    id: 'llamacpp',
-    transport: 'openai-http',
-    mode: 'direct',
-    url: 'http://127.0.0.1:8080/v1',
-    model: '',
-    apiKey: '',
-    timeoutSec: 120
-  },
-  unsloth: {
-    name: 'Unsloth / Strata Engine',
-    id: 'local_llm',
-    transport: 'openai-http',
-    mode: 'direct',
-    url: 'http://127.0.0.1:8000/v1',
-    model: '',
-    apiKey: '',
-    timeoutSec: 120
-  },
-  ollama: {
-    name: 'Ollama Local',
-    id: 'ollama',
-    transport: 'openai-http',
-    mode: 'direct',
-    url: 'http://127.0.0.1:11434/v1',
-    model: '',
-    apiKey: '',
-    timeoutSec: 120
-  },
-  blender: {
-    name: 'Blender MCP',
-    id: 'blender',
-    transport: 'stdio',
-    mode: 'direct',
-    command: 'uvx',
-    args: ['blender-mcp'],
-    timeoutSec: 120
-  },
-  'custom-http': {
-    name: 'Local HTTP MCP',
-    id: 'local_mcp',
-    transport: 'http',
-    mode: 'direct',
-    url: 'http://127.0.0.1:3800/mcp',
-    apiKey: '',
-    timeoutSec: 120
-  },
-  'custom-stdio': {
-    name: 'Local Stdio MCP',
-    id: 'custom_mcp',
-    transport: 'stdio',
-    mode: 'direct',
-    command: 'node',
-    args: [],
-    timeoutSec: 120
-  }
+  llamacpp: { name: 'llama.cpp Server', id: 'llamacpp', transport: 'openai-http', mode: 'direct', url: 'http://127.0.0.1:8080/v1', model: '', apiKey: '', timeoutSec: 120 },
+  unsloth: { name: 'Unsloth / Strata Engine', id: 'local_llm', transport: 'openai-http', mode: 'direct', url: 'http://127.0.0.1:8000/v1', model: '', apiKey: '', timeoutSec: 120 },
+  ollama: { name: 'Ollama Local', id: 'ollama', transport: 'openai-http', mode: 'direct', url: 'http://127.0.0.1:11434/v1', model: '', apiKey: '', timeoutSec: 120 },
+  blender: { name: 'Blender MCP', id: 'blender', transport: 'stdio', mode: 'direct', command: 'uvx', args: ['blender-mcp'], timeoutSec: 120 },
+  'custom-http': { name: 'Local HTTP MCP', id: 'local_mcp', transport: 'http', mode: 'direct', url: 'http://127.0.0.1:3800/mcp', apiKey: '', timeoutSec: 120 },
+  'custom-stdio': { name: 'Local Stdio MCP', id: 'custom_mcp', transport: 'stdio', mode: 'direct', command: 'node', args: [], timeoutSec: 120 }
 };
-
 function syncExtTransportFields() {
   const tr = el('extTransport').value;
   el('extHttpFields').classList.toggle('hidden', tr === 'stdio');
   el('extStdioFields').classList.toggle('hidden', tr !== 'stdio');
   el('extModelRow').classList.toggle('hidden', tr !== 'openai-http');
 }
-
 function readExtEditorConfig() {
-  const transport = el('extTransport').value;
-  const rawArgs = el('extArgs').value.trim();
   return {
     name: el('extName').value.trim() || el('extId').value.trim() || 'External MCP',
     id: el('extId').value.trim() || el('extName').value.trim() || 'mcp',
-    transport,
+    transport: el('extTransport').value,
     mode: el('extMode').value === 'proxy' ? 'proxy' : 'direct',
     enabled: editingExtIndex >= 0 ? extMcpsCache[editingExtIndex].enabled !== false : true,
     url: el('extUrl').value.trim(),
@@ -978,10 +2586,9 @@ function readExtEditorConfig() {
     apiKey: el('extApiKey').value.trim(),
     timeoutSec: Math.max(5, Math.min(600, Number(el('extTimeout').value) || 120)),
     command: el('extCommand').value.trim(),
-    args: rawArgs
+    args: el('extArgs').value.trim()
   };
 }
-
 function openExtEditor(cfg, index = -1) {
   editingExtIndex = index;
   el('extMcpEditorTitle').textContent = index >= 0 ? `Edit Connector: ${cfg.name}` : `Add Connector: ${cfg.name || 'New'}`;
@@ -996,74 +2603,37 @@ function openExtEditor(cfg, index = -1) {
   el('extCommand').value = cfg.command || '';
   el('extArgs').value = Array.isArray(cfg.args) ? cfg.args.join(' ') : (cfg.args || '');
   el('extMcpTestStatus').className = 'ext-test-status hidden';
-  el('extMcpTestStatus').textContent = '';
   syncExtTransportFields();
   el('extMcpEditor').classList.remove('hidden');
 }
-
 function renderExtMcpList() {
   const listEl = el('extMcpList');
   listEl.innerHTML = '';
   if (!extMcpsCache.length) {
-    listEl.innerHTML = '<div class="empty-list">No external MCPs or local LLMs configured yet. Use Quick Add above to connect llama.cpp, Unsloth, Strata, or Blender MCP.</div>';
+    listEl.innerHTML = '<div class="empty-inline">No external MCPs or local LLMs configured yet.</div>';
     return;
   }
-
   extMcpsCache.forEach((cfg, idx) => {
     const row = document.createElement('div');
     row.className = 'list-row';
-    const targetDesc = cfg.transport === 'stdio'
-      ? `${cfg.command} ${(cfg.args || []).join(' ')}`.trim()
-      : (cfg.url || '(no URL)');
-
-    const main = document.createElement('div');
-    main.className = 'list-row-main';
-    main.innerHTML = `
-      <div class="list-row-title">
-        <strong>${escapeHtml(cfg.name)}</strong>
-        <span class="badge">${escapeHtml(cfg.id)}</span>
-        <span class="badge">${escapeHtml(cfg.transport)}</span>
-        <span class="badge">${escapeHtml(cfg.mode)}</span>
-        ${cfg.enabled === false ? '<span class="badge">disabled</span>' : ''}
+    const targetDesc = cfg.transport === 'stdio' ? `${cfg.command} ${(cfg.args || []).join(' ')}`.trim() : (cfg.url || '(no URL)');
+    row.innerHTML = `
+      <div class="list-row-main">
+        <div class="list-row-title"><strong>${escapeHtml(cfg.name)}</strong><span class="badge">${escapeHtml(cfg.id)}</span><span class="badge">${escapeHtml(cfg.transport)}</span></div>
+        <div class="list-row-sub">${escapeHtml(targetDesc)}</div>
       </div>
-      <div class="list-row-sub">${escapeHtml(targetDesc)}</div>
+      <div class="list-row-actions">
+        <button class="btn btn-ghost btn-xs act-tog">${cfg.enabled === false ? 'Enable' : 'Disable'}</button>
+        <button class="btn btn-secondary btn-xs act-ed">Edit</button>
+        <button class="btn btn-danger-outline btn-xs act-rm">Remove</button>
+      </div>
     `;
-
-    const actions = document.createElement('div');
-    actions.className = 'list-row-actions';
-
-    const btnToggle = document.createElement('button');
-    btnToggle.className = 'btn btn-ghost btn-xs';
-    btnToggle.textContent = cfg.enabled === false ? 'Enable' : 'Disable';
-    btnToggle.onclick = async () => {
-      extMcpsCache[idx].enabled = cfg.enabled === false;
-      const updated = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
-      extMcpsCache = updated.externalMcps || [];
-      renderExtMcpList();
-    };
-
-    const btnEdit = document.createElement('button');
-    btnEdit.className = 'btn btn-secondary btn-xs';
-    btnEdit.textContent = 'Edit';
-    btnEdit.onclick = () => openExtEditor(cfg, idx);
-
-    const btnDel = document.createElement('button');
-    btnDel.className = 'btn btn-danger-outline btn-xs';
-    btnDel.textContent = 'Remove';
-    btnDel.onclick = async () => {
-      extMcpsCache.splice(idx, 1);
-      const updated = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
-      extMcpsCache = updated.externalMcps || [];
-      renderExtMcpList();
-      showToast(`Removed ${cfg.name}`);
-    };
-
-    actions.append(btnToggle, btnEdit, btnDel);
-    row.append(main, actions);
+    row.querySelector('.act-tog').onclick = async () => { extMcpsCache[idx].enabled = cfg.enabled === false; const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; renderExtMcpList(); };
+    row.querySelector('.act-ed').onclick = () => openExtEditor(cfg, idx);
+    row.querySelector('.act-rm').onclick = async () => { extMcpsCache.splice(idx, 1); const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; renderExtMcpList(); showToast(`Removed ${cfg.name}`, 'info'); };
     listEl.appendChild(row);
   });
 }
-
 el('btnOpenExternalMcps').onclick = async () => {
   const s = await window.bridgeApi.getSettings();
   extMcpsCache = Array.isArray(s.externalMcps) ? s.externalMcps.map((x) => ({ ...x })) : [];
@@ -1071,53 +2641,134 @@ el('btnOpenExternalMcps').onclick = async () => {
   renderExtMcpList();
   el('externalMcpsModal').classList.remove('hidden');
 };
-
-el('btnCloseExtMcps').onclick = () => {
-  el('externalMcpsModal').classList.add('hidden');
-};
-
+el('btnCloseExtMcps').onclick = () => el('externalMcpsModal').classList.add('hidden');
 el('extTransport').onchange = syncExtTransportFields;
-
-document.querySelectorAll('.ext-preset-btn').forEach((btn) => {
-  btn.onclick = () => {
-    const preset = EXT_PRESETS[btn.dataset.preset];
-    if (preset) openExtEditor({ ...preset }, -1);
-  };
-});
-
-el('btnCancelExtEdit').onclick = () => {
-  el('extMcpEditor').classList.add('hidden');
-  editingExtIndex = -1;
-};
-
+document.querySelectorAll('.ext-preset-btn').forEach((btn) => { btn.onclick = () => { const p = EXT_PRESETS[btn.dataset.preset]; if (p) openExtEditor({ ...p }, -1); }; });
+el('btnCancelExtEdit').onclick = () => { el('extMcpEditor').classList.add('hidden'); editingExtIndex = -1; };
 el('btnTestExtMcp').onclick = async () => {
-  const statusEl = el('extMcpTestStatus');
-  statusEl.className = 'ext-test-status';
-  statusEl.textContent = 'Testing connection...';
-  statusEl.classList.remove('hidden');
+  const st = el('extMcpTestStatus');
+  st.className = 'ext-test-status';
+  st.textContent = 'Testing connection…';
+  st.classList.remove('hidden');
   const res = await window.bridgeApi.testExternalMcp(readExtEditorConfig());
   if (res && res.ok) {
-    const toolNames = (res.tools || []).map((t) => t.name).join(', ');
-    const modelInfo = res.models && res.models.length ? ` | Models: ${res.models.join(', ')}` : '';
-    statusEl.className = 'ext-test-status ok';
-    statusEl.textContent = `Connected! Tools (${(res.tools || []).length}): ${toolNames || 'none'}${modelInfo}`;
+    st.className = 'ext-test-status ok';
+    st.textContent = `Connected! Tools (${(res.tools || []).length}): ${(res.tools || []).map((t) => t.name).join(', ') || 'none'}`;
   } else {
-    statusEl.className = 'ext-test-status err';
-    statusEl.textContent = `Connection failed: ${(res && res.error) || 'Unknown error'}`;
+    st.className = 'ext-test-status err';
+    st.textContent = `Connection failed: ${(res && res.error) || 'Unknown error'}`;
   }
 };
-
 el('btnSaveExtEdit').onclick = async () => {
   const cfg = readExtEditorConfig();
-  if (editingExtIndex >= 0) {
-    extMcpsCache[editingExtIndex] = cfg;
-  } else {
-    extMcpsCache.push(cfg);
-  }
-  const updated = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
-  extMcpsCache = updated.externalMcps || [];
+  if (editingExtIndex >= 0) extMcpsCache[editingExtIndex] = cfg;
+  else extMcpsCache.push(cfg);
+  const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
+  extMcpsCache = u.externalMcps || [];
   el('extMcpEditor').classList.add('hidden');
   editingExtIndex = -1;
   renderExtMcpList();
-  showToast(`Saved ${cfg.name} (live-reloaded to running instances)`);
+  showToast(`Saved ${cfg.name}`);
 };
+
+// Keyboard shortcuts & dismiss
+document.addEventListener('click', closeAllDropdowns);
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+    e.preventDefault();
+    toggleLeftSidebar();
+  } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+    e.preventDefault();
+    toggleRightSidebar();
+  } else if (e.key === 'Escape') {
+    closeAllDropdowns();
+    ['instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal'].forEach((id) => {
+      el(id)?.classList.add('hidden');
+    });
+  }
+});
+
+// IPC Subscriptions & Boot
+window.bridgeApi.onInstanceUpdated((updated) => {
+  const idx = state.instances.findIndex((i) => i.id === updated.id);
+  const prevDir = idx >= 0 ? state.instances[idx].projectDir : '';
+  if (idx === -1) state.instances.push(updated);
+  else state.instances[idx] = updated;
+  if (updated.id === state.selectedId && prevDir && prevDir.toLowerCase() !== updated.projectDir.toLowerCase()) {
+    state.folderFilter = updated.projectDir;
+    refreshWorkspaceIntel(updated.projectDir);
+  }
+  renderAll();
+});
+
+window.bridgeApi.onInstanceLog(({ instanceId, entry }) => {
+  const inst = state.instances.find((i) => i.id === instanceId);
+  if (!inst) return;
+  inst.logs.push(entry);
+  if (inst.logs.length > 500) inst.logs.shift();
+  if (state.viewMode === 'instance' && state.selectedId === instanceId) {
+    el('tabBadgeLogs').textContent = String(inst.logs.length);
+    if (state.activeTab === 'logs') renderLogsTab(inst);
+  }
+});
+
+window.bridgeApi.onInstanceDeleted((id) => {
+  state.instances = state.instances.filter((i) => i.id !== id);
+  if (state.selectedId === id) {
+    state.selectedId = state.instances[0]?.id || null;
+    state.folderFilter = state.instances[0]?.projectDir || 'all';
+  }
+  renderAll();
+});
+
+if (typeof window.bridgeApi.onArchiveUpdated === 'function') {
+  window.bridgeApi.onArchiveUpdated((items) => {
+    state.archived = Array.isArray(items) ? items : [];
+    renderSidebar();
+    if (state.viewMode === 'archive') renderArchiveView();
+  });
+}
+
+window.bridgeApi.onLinkRegenerated((info) => showRegenModal(info));
+window.bridgeApi.onGlobalStatus((msg) => {
+  const bar = el('globalStatusBar');
+  if (!msg) bar.classList.add('hidden');
+  else { bar.textContent = msg; bar.classList.remove('hidden'); }
+});
+
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if (state.settings.theme === 'system') applyBrandingAndTheme();
+  });
+}
+
+(async () => {
+  const [settings, instances, archived] = await Promise.all([
+    window.bridgeApi.getSettings(),
+    window.bridgeApi.listInstances(),
+    window.bridgeApi.listArchivedConversations()
+  ]);
+  state.settings = { ...state.settings, ...settings };
+  state.instances = Array.isArray(instances) ? instances : [];
+  state.archived = Array.isArray(archived) ? archived : [];
+  if (state.instances.length > 0) {
+    const first = state.instances[0];
+    state.selectedId = first.id;
+    state.folderFilter = first.projectDir;
+    await refreshWorkspaceIntel(first.projectDir);
+    // Start with the right preview panel collapsed on narrow windows so the main workspace always has priority
+    const isNarrow = window.innerWidth < 1120;
+    const pinnedConv = first.pinnedConversationId
+      ? (first.conversations || []).find((c) => c.id === first.pinnedConversationId)
+      : null;
+    const latestConv = pinnedConv
+      || (first.conversations || []).find((c) => (c.folder || '').toLowerCase() === first.projectDir.toLowerCase())
+      || (first.conversations || [])[0];
+    if (latestConv) {
+      await openConversationPreview(first, latestConv, 'md');
+    }
+    if (isNarrow) state.rightCollapsed = true;
+  }
+  initSidebarResizers();
+  renderAll();
+})();

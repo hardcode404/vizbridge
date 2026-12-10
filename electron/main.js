@@ -1,6 +1,8 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage } = require('electron');
 const { InstanceManager } = require('./instance-manager');
 
@@ -53,16 +55,29 @@ function syncTrayState() {
   }
 }
 
+function syncBrandingState() {
+  if (!instanceManager) return;
+  const s = instanceManager.getSettings();
+  const title = `${s.brandTitle || 'VizBridge'} — Workspace Manager`;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setTitle(title);
+  }
+  if (tray && !tray.isDestroyed()) {
+    tray.setToolTip(title);
+  }
+}
+
 function createWindow() {
   Menu.setApplicationMenu(null);
+  const s = instanceManager ? instanceManager.getSettings() : { brandTitle: 'VizBridge', theme: 'dark' };
 
   mainWindow = new BrowserWindow({
-    width: 1220,
-    height: 800,
-    minWidth: 940,
-    minHeight: 620,
-    backgroundColor: '#0F1115',
-    title: 'VizBridge — Multi-Instance MCP Manager',
+    width: 1280,
+    height: 820,
+    minWidth: 960,
+    minHeight: 640,
+    backgroundColor: s.theme === 'light' ? '#F5F7FA' : '#0B0E14',
+    title: `${s.brandTitle || 'VizBridge'} — Workspace Manager`,
     icon: path.join(__dirname, '..', 'images', 'vizbridge_logo.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -136,8 +151,42 @@ function registerIpcHandlers() {
     return true;
   });
 
-  ipcMain.handle('bridge:answer-approval', (_event, { id, approvalId, approved }) => {
-    return instanceManager.answerApproval(id, approvalId, approved);
+  ipcMain.handle('bridge:answer-approval', (_event, { id, approvalId, approved, alwaysAllowPrefix }) => {
+    return instanceManager.answerApproval(id, approvalId, approved, { alwaysAllowPrefix });
+  });
+
+  ipcMain.handle('bridge:remove-allowed-command', (_event, { id, prefix }) => {
+    return instanceManager.removeAllowedCommand(id, prefix);
+  });
+
+  ipcMain.handle('bridge:open-terminal', (_event, folderPath) => {
+    if (!folderPath || !fs.existsSync(folderPath)) return false;
+    try {
+      if (process.platform === 'win32') {
+        spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', `Set-Location -LiteralPath '${folderPath.replace(/'/g, "''")}'`], {
+          detached: true, stdio: 'ignore', windowsHide: true
+        }).unref();
+      } else if (process.platform === 'darwin') {
+        spawn('open', ['-a', 'Terminal', folderPath], { detached: true, stdio: 'ignore' }).unref();
+      } else {
+        spawn('x-terminal-emulator', [], { cwd: folderPath, detached: true, stdio: 'ignore' }).unref();
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  });
+
+  ipcMain.handle('bridge:open-vscode', (_event, targetPath) => {
+    if (!targetPath || !fs.existsSync(targetPath)) return false;
+    try {
+      const cmd = process.platform === 'win32' ? 'code.cmd' : 'code';
+      spawn(cmd, [targetPath], { detached: true, stdio: 'ignore', windowsHide: true, shell: process.platform === 'win32' }).unref();
+      return true;
+    } catch (e) {
+      shell.openPath(targetPath);
+      return true;
+    }
   });
 
   ipcMain.handle('bridge:set-approval-mode', (_event, { id, mode }) => {
@@ -210,18 +259,141 @@ function registerIpcHandlers() {
     return instanceManager.deleteConversation(id, conversationId);
   });
 
+  ipcMain.handle('bridge:pin-conversation', (_event, { id, conversationId }) => {
+    return instanceManager.pinConversation(id, conversationId);
+  });
+
+  ipcMain.handle('bridge:get-step-diff', (_event, { conversationId, stepId, instId }) => {
+    return instanceManager.getStepDiff(conversationId, stepId, instId || '');
+  });
+
+  ipcMain.handle('bridge:revert-single-step', (_event, { id, conversationId, stepId }) => {
+    return instanceManager.revertSingleStep(id, conversationId, stepId);
+  });
+
+  ipcMain.handle('bridge:bulk-archive-conversations', (_event, { id, convIds }) => {
+    return instanceManager.bulkArchiveConversations(id, convIds);
+  });
+
+  ipcMain.handle('bridge:bulk-delete-conversations', (_event, { id, convIds, checkpointRefs }) => {
+    return instanceManager.bulkDeleteConversations(id, convIds, checkpointRefs);
+  });
+
+  ipcMain.handle('bridge:bulk-restore-archived', (_event, { archiveIds, targetInstanceId, addFolder }) => {
+    return instanceManager.bulkRestoreArchived(archiveIds, targetInstanceId, { addFolder: addFolder !== false });
+  });
+
+  ipcMain.handle('bridge:bulk-delete-archived', (_event, archiveIds) => {
+    return instanceManager.bulkDeleteArchived(archiveIds);
+  });
+
+  ipcMain.handle('bridge:get-workspace-intel', (_event, folderPath) => {
+    return instanceManager.getWorkspaceIntel(folderPath);
+  });
+
+  ipcMain.handle('bridge:save-rule-file', (_event, { folderPath, fileName, content }) => {
+    return instanceManager.saveRuleFile(folderPath, fileName, content);
+  });
+
+  ipcMain.handle('bridge:read-skill-detail', (_event, { folderPath, skillId }) => {
+    return instanceManager.readSkillDetail(folderPath, skillId);
+  });
+
+  ipcMain.handle('bridge:save-instance-instruction', (_event, { id, item }) => {
+    return instanceManager.saveInstanceInstruction(id, item);
+  });
+
+  ipcMain.handle('bridge:toggle-instance-instruction', (_event, { id, instructionId, enabled }) => {
+    return instanceManager.toggleInstanceInstruction(id, instructionId, enabled);
+  });
+
+  ipcMain.handle('bridge:delete-instance-instruction', (_event, { id, instructionId }) => {
+    return instanceManager.deleteInstanceInstruction(id, instructionId);
+  });
+
+  ipcMain.handle('bridge:bulk-set-intel-enabled', (_event, { id, instructionIds, rulePaths, skillIds, enabled }) => {
+    return instanceManager.bulkSetIntelEnabled(id, { instructionIds, rulePaths, skillIds, enabled });
+  });
+
+  ipcMain.handle('bridge:bulk-delete-instructions', (_event, { id, instructionIds }) => {
+    return instanceManager.bulkDeleteInstructions(id, instructionIds);
+  });
+
+  ipcMain.handle('bridge:create-conversation', (_event, { id, title, folder }) => {
+    return instanceManager.createConversation(id, { title, folder });
+  });
+
+  ipcMain.handle('bridge:rename-conversation', (_event, { id, conversationId, title }) => {
+    return instanceManager.renameConversation(id, conversationId, title);
+  });
+
+  ipcMain.handle('bridge:archive-conversation', (_event, { id, conversationId }) => {
+    return instanceManager.archiveConversation(id, conversationId);
+  });
+
+  ipcMain.handle('bridge:list-archived-conversations', () => {
+    return instanceManager.listArchivedConversations();
+  });
+
+  ipcMain.handle('bridge:restore-archived-conversation', (_event, { archiveId, targetInstanceId, addFolder }) => {
+    return instanceManager.restoreArchivedConversation(archiveId, targetInstanceId, { addFolder: addFolder !== false });
+  });
+
+  ipcMain.handle('bridge:delete-archived-conversation', (_event, archiveId) => {
+    return instanceManager.deleteArchivedConversation(archiveId);
+  });
+
+  ipcMain.handle('bridge:get-checkpoint-detail', (_event, { folderPath, checkpointId }) => {
+    return instanceManager.getCheckpointDetail(folderPath, checkpointId);
+  });
+
+  ipcMain.handle('bridge:delete-checkpoint', (_event, { id, folderPath, checkpointId }) => {
+    return instanceManager.deleteCheckpoint(id, folderPath, checkpointId);
+  });
+
+  ipcMain.handle('bridge:reset-context-meter', (_event, id) => {
+    return instanceManager.resetContextMeter(id);
+  });
+
+  ipcMain.handle('bridge:pick-brand-icon', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose Custom Brand Icon (SVG / PNG / WebP)',
+      properties: ['openFile'],
+      filters: [{ name: 'Images', extensions: ['svg', 'png', 'webp', 'jpg', 'jpeg'] }]
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths.length) return null;
+    const file = res.filePaths[0];
+    const stat = fs.statSync(file);
+    if (stat.size > 350 * 1024) {
+      throw new Error('Icon file must be under 350 KB.');
+    }
+    const ext = path.extname(file).toLowerCase();
+    const mime = ext === '.svg' ? 'image/svg+xml'
+      : ext === '.png' ? 'image/png'
+      : ext === '.webp' ? 'image/webp'
+      : 'image/jpeg';
+    return `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`;
+  });
+
   ipcMain.handle('bridge:stop-command', (_event, { id, cmdId }) => {
     return instanceManager.stopCommand(id, cmdId);
   });
 
   ipcMain.handle('bridge:get-settings', () => {
-    return instanceManager.getSettings();
+    return {
+      ...instanceManager.getSettings(),
+      effectiveBrandIcon: instanceManager.getEffectiveBrandIcon()
+    };
   });
 
   ipcMain.handle('bridge:update-settings', (_event, { patch, applyModeToExisting }) => {
     const updated = instanceManager.updateSettings(patch, { applyModeToExisting: Boolean(applyModeToExisting) });
     syncTrayState();
-    return updated;
+    syncBrandingState();
+    return {
+      ...updated,
+      effectiveBrandIcon: instanceManager.getEffectiveBrandIcon()
+    };
   });
 
   ipcMain.handle('bridge:test-external-mcp', async (_event, config) => {
@@ -235,6 +407,7 @@ app.whenReady().then(async () => {
   instanceManager.on('instance-updated', (data) => sendToRenderer('bridge:instance-updated', data));
   instanceManager.on('instance-log', (data) => sendToRenderer('bridge:instance-log', data));
   instanceManager.on('instance-deleted', (id) => sendToRenderer('bridge:instance-deleted', id));
+  instanceManager.on('archive-updated', (items) => sendToRenderer('bridge:archive-updated', items));
   instanceManager.on('link-regenerated', (info) => sendToRenderer('bridge:link-regenerated', info));
   instanceManager.on('global-status', (msg) => sendToRenderer('bridge:global-status', msg));
 

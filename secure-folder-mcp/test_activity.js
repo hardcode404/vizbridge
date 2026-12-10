@@ -358,7 +358,7 @@ test('server runs safely without IPC in stdio mode', { timeout: 20000 }, async (
   });
 
   const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
-  assert.equal(init.result.serverInfo.name, 'Bridge');
+  assert.equal(init.result.serverInfo.name, 'VizBridge');
 
   const w = await rpc('tools/call', { name: 'write_file', arguments: { path: 'hello.txt', content: 'a\nb\n' } });
   assert.equal(w.result.isError, false);

@@ -74,7 +74,8 @@ const serverScript = path.join(scriptDir, 'secure-folder-mcp', 'server.js');
 
 // Bridge-specific configuration. This intentionally lives under ~/.bridge and
 // never reads or writes cloudflared's own ~/.cloudflared files.
-const bridgeHomeDir = path.join(os.homedir(), '.bridge');
+const { getVizBridgeHomeDir } = require('./secure-folder-mcp/home-dir');
+const bridgeHomeDir = getVizBridgeHomeDir();
 const bridgeConfigPath = path.join(bridgeHomeDir, 'config.json');
 
 function normalizePublicUrl(value) {

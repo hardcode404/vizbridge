@@ -1,8 +1,13 @@
 'use strict';
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
 contextBridge.exposeInMainWorld('bridgeApi', {
+  setZoomFactor: (factor) => {
+    const clamped = Math.min(1.35, Math.max(0.8, Number(factor) || 1));
+    webFrame.setZoomFactor(clamped);
+    return clamped;
+  },
   listInstances: () => ipcRenderer.invoke('bridge:list'),
   pickFolder: () => ipcRenderer.invoke('bridge:pick-folder'),
   addInstance: (opts) => ipcRenderer.invoke('bridge:add-instance', opts),
@@ -12,7 +17,11 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   deleteInstance: (id) => ipcRenderer.invoke('bridge:delete-instance', id),
   copyText: (text) => ipcRenderer.invoke('bridge:copy-text', text),
   openFolder: (folderPath) => ipcRenderer.invoke('bridge:open-folder', folderPath),
-  answerApproval: (id, approvalId, approved) => ipcRenderer.invoke('bridge:answer-approval', { id, approvalId, approved }),
+  openTerminal: (folderPath) => ipcRenderer.invoke('bridge:open-terminal', folderPath),
+  openVscode: (targetPath) => ipcRenderer.invoke('bridge:open-vscode', targetPath),
+  answerApproval: (id, approvalId, approved, alwaysAllowPrefix = '') =>
+    ipcRenderer.invoke('bridge:answer-approval', { id, approvalId, approved, alwaysAllowPrefix }),
+  removeAllowedCommand: (id, prefix) => ipcRenderer.invoke('bridge:remove-allowed-command', { id, prefix }),
   setApprovalMode: (id, mode) => ipcRenderer.invoke('bridge:set-approval-mode', { id, mode }),
   setTunnelProvider: (id, provider) => ipcRenderer.invoke('bridge:set-tunnel-provider', { id, provider }),
   checkTailscale: () => ipcRenderer.invoke('bridge:check-tailscale'),
@@ -28,6 +37,39 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   rollbackConversation: (id, conversationId, toStepIndex = 0) =>
     ipcRenderer.invoke('bridge:rollback-conversation', { id, conversationId, toStepIndex }),
   deleteConversation: (id, conversationId) => ipcRenderer.invoke('bridge:delete-conversation', { id, conversationId }),
+  pinConversation: (id, conversationId) => ipcRenderer.invoke('bridge:pin-conversation', { id, conversationId }),
+  getStepDiff: (conversationId, stepId, instId = '') =>
+    ipcRenderer.invoke('bridge:get-step-diff', { conversationId, stepId, instId }),
+  revertSingleStep: (id, conversationId, stepId) => ipcRenderer.invoke('bridge:revert-single-step', { id, conversationId, stepId }),
+  bulkArchiveConversations: (id, convIds) => ipcRenderer.invoke('bridge:bulk-archive-conversations', { id, convIds }),
+  bulkDeleteConversations: (id, convIds, checkpointRefs = []) =>
+    ipcRenderer.invoke('bridge:bulk-delete-conversations', { id, convIds, checkpointRefs }),
+  bulkRestoreArchived: (archiveIds, targetInstanceId, addFolder = true) =>
+    ipcRenderer.invoke('bridge:bulk-restore-archived', { archiveIds, targetInstanceId, addFolder }),
+  bulkDeleteArchived: (archiveIds) => ipcRenderer.invoke('bridge:bulk-delete-archived', archiveIds),
+  getWorkspaceIntel: (folderPath) => ipcRenderer.invoke('bridge:get-workspace-intel', folderPath),
+  saveRuleFile: (folderPath, fileName, content) => ipcRenderer.invoke('bridge:save-rule-file', { folderPath, fileName, content }),
+  readSkillDetail: (folderPath, skillId) => ipcRenderer.invoke('bridge:read-skill-detail', { folderPath, skillId }),
+  saveInstanceInstruction: (id, item) => ipcRenderer.invoke('bridge:save-instance-instruction', { id, item }),
+  toggleInstanceInstruction: (id, instructionId, enabled) =>
+    ipcRenderer.invoke('bridge:toggle-instance-instruction', { id, instructionId, enabled }),
+  deleteInstanceInstruction: (id, instructionId) =>
+    ipcRenderer.invoke('bridge:delete-instance-instruction', { id, instructionId }),
+  bulkSetIntelEnabled: (id, payload) =>
+    ipcRenderer.invoke('bridge:bulk-set-intel-enabled', { id, ...(payload || {}) }),
+  bulkDeleteInstructions: (id, instructionIds) =>
+    ipcRenderer.invoke('bridge:bulk-delete-instructions', { id, instructionIds }),
+  createConversation: (id, title, folder) => ipcRenderer.invoke('bridge:create-conversation', { id, title, folder }),
+  renameConversation: (id, conversationId, title) => ipcRenderer.invoke('bridge:rename-conversation', { id, conversationId, title }),
+  archiveConversation: (id, conversationId) => ipcRenderer.invoke('bridge:archive-conversation', { id, conversationId }),
+  listArchivedConversations: () => ipcRenderer.invoke('bridge:list-archived-conversations'),
+  restoreArchivedConversation: (archiveId, targetInstanceId, addFolder = true) =>
+    ipcRenderer.invoke('bridge:restore-archived-conversation', { archiveId, targetInstanceId, addFolder }),
+  deleteArchivedConversation: (archiveId) => ipcRenderer.invoke('bridge:delete-archived-conversation', archiveId),
+  getCheckpointDetail: (folderPath, checkpointId) => ipcRenderer.invoke('bridge:get-checkpoint-detail', { folderPath, checkpointId }),
+  deleteCheckpoint: (id, folderPath, checkpointId) => ipcRenderer.invoke('bridge:delete-checkpoint', { id, folderPath, checkpointId }),
+  resetContextMeter: (id) => ipcRenderer.invoke('bridge:reset-context-meter', id),
+  pickBrandIcon: () => ipcRenderer.invoke('bridge:pick-brand-icon'),
   stopCommand: (id, cmdId) => ipcRenderer.invoke('bridge:stop-command', { id, cmdId }),
   getSettings: () => ipcRenderer.invoke('bridge:get-settings'),
   updateSettings: (patch, applyModeToExisting = false) =>
@@ -48,6 +90,11 @@ contextBridge.exposeInMainWorld('bridgeApi', {
     const handler = (_e, id) => cb(id);
     ipcRenderer.on('bridge:instance-deleted', handler);
     return () => ipcRenderer.removeListener('bridge:instance-deleted', handler);
+  },
+  onArchiveUpdated: (cb) => {
+    const handler = (_e, items) => cb(items);
+    ipcRenderer.on('bridge:archive-updated', handler);
+    return () => ipcRenderer.removeListener('bridge:archive-updated', handler);
   },
   onLinkRegenerated: (cb) => {
     const handler = (_e, info) => cb(info);
