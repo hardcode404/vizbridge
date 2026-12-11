@@ -2226,14 +2226,14 @@ async function refreshLanStatusUI() {
     const wrap = el('lanUrlsList');
     if (wrap) {
       const items = [
-        ...(st.urls || []).map((u) => ({ label: `Wi-Fi LAN (${u.interface})`, url: u.url })),
+        ...(st.urls || []).map((u) => ({ label: `Wi-Fi / Ethernet LAN (${u.interface})`, url: u.url })),
         ...(st.tailscaleUrls || []).map((u) => ({ label: 'Tailscale Private (Encrypted)', url: u.url }))
       ];
       if (!items.length && st.localUrl) {
         items.push({ label: 'Localhost', url: st.localUrl });
       }
-      wrap.innerHTML = items.map((item) => `
-        <div class="ag-row" style="padding:7px 10px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2);">
+      wrap.innerHTML = (!st.running ? `<div class="muted" style="font-size:11.5px; color:var(--amber); margin-bottom:2px;">Server is currently offline — turn on <strong>Enable LAN Mobile Control</strong> above to start listening.</div>` : '') + items.map((item) => `
+        <div class="ag-row" style="padding:7px 10px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2); ${st.running ? '' : 'opacity:0.6;'}">
           <div style="min-width:0;">
             <div class="muted" style="font-size:11px;">${escapeHtml(item.label)}</div>
             <code class="mono" style="font-size:12px; color:var(--text);">${escapeHtml(item.url)}</code>
@@ -2681,6 +2681,21 @@ el('btnSaveSettings').onclick = async () => {
   showToast('Settings saved & applied live');
 };
 
+if (el('chkLanEnabled')) {
+  el('chkLanEnabled').onchange = async () => {
+    const enabled = Boolean(el('chkLanEnabled').checked);
+    const port = Math.min(65000, Math.max(1024, Number(el('setLanPort')?.value) || 3790));
+    if (enabled && !state.settings.hasLanPassword) {
+      showToast('Set an Access Password below, then click "Set / Update Password"', 'info');
+      el('setLanPassword')?.focus();
+      return;
+    }
+    const updated = await window.bridgeApi.updateSettings({ lanControlEnabled: enabled, lanControlPort: port }, false);
+    if (updated) state.settings = { ...state.settings, ...updated };
+    await refreshLanStatusUI();
+    showToast(enabled ? `LAN Mobile Control started on port :${port}` : 'LAN Mobile Control stopped', 'info');
+  };
+}
 if (el('btnSaveLanPassword')) {
   el('btnSaveLanPassword').onclick = async () => {
     const pwd = el('setLanPassword')?.value || '';
@@ -2692,8 +2707,13 @@ if (el('btnSaveLanPassword')) {
       if (res && res.settings) state.settings = { ...state.settings, ...res.settings };
       if (el('setLanPassword')) el('setLanPassword').value = '';
       if (el('setLanPasswordConfirm')) el('setLanPasswordConfirm').value = '';
+      if (el('chkLanEnabled')?.checked) {
+        const port = Math.min(65000, Math.max(1024, Number(el('setLanPort')?.value) || 3790));
+        const updated = await window.bridgeApi.updateSettings({ lanControlEnabled: true, lanControlPort: port }, false);
+        if (updated) state.settings = { ...state.settings, ...updated };
+      }
       await refreshLanStatusUI();
-      showToast('LAN password updated');
+      showToast(el('chkLanEnabled')?.checked ? 'LAN password saved & server started' : 'LAN password updated');
     } catch (err) {
       showToast(err.message || 'Failed to set password', 'error');
     }
@@ -2979,8 +2999,53 @@ el('btnDoHistoryConfirm').onclick = async () => {
     } else {
       showToast(`Tailscale rotation failed: ${(res && res.error) || 'Unknown error'}`, 'error');
     }
+  } else if (act.mode === 'system-power') {
+    if (typeof window.bridgeApi.systemPower !== 'function') return;
+    try {
+      const res = await window.bridgeApi.systemPower(act.action);
+      if (res && res.ok) {
+        showToast(`${res.label || 'Power action'} scheduled…`, 'info');
+      } else {
+        showToast(`Power action failed: ${(res && res.error) || 'Unknown error'}`, 'error');
+      }
+    } catch (err) {
+      showToast(`Power action failed: ${err.message}`, 'error');
+    }
   }
 };
+
+// Host PC Power Controls modal (Desktop app only — never exposed via MCP)
+function confirmDesktopPowerAction(action, title, msg) {
+  el('powerModal')?.classList.add('hidden');
+  openHistoryConfirmModal({ mode: 'system-power', action, title, msg });
+}
+if (el('btnOpenPower')) {
+  el('btnOpenPower').onclick = () => el('powerModal')?.classList.remove('hidden');
+}
+if (el('btnClosePowerModal')) {
+  el('btnClosePowerModal').onclick = () => el('powerModal')?.classList.add('hidden');
+}
+if (el('btnPowerSleep')) {
+  el('btnPowerSleep').onclick = () => confirmDesktopPowerAction(
+    'sleep',
+    'Sleep This PC?',
+    'Put this computer to sleep now? Active MCP servers and LAN access will pause until the PC wakes up.'
+  );
+}
+if (el('btnPowerHibernate')) {
+  el('btnPowerHibernate').onclick = () => confirmDesktopPowerAction(
+    'hibernate',
+    'Hibernate This PC?',
+    'Save the current session to disk and hibernate this computer now?'
+  );
+}
+if (el('btnPowerShutdown')) {
+  el('btnPowerShutdown').onclick = () => confirmDesktopPowerAction(
+    'shutdown',
+    'Shut Down This PC?',
+    'Shut down this computer in 3 seconds? Make sure any unsaved work is saved first.'
+  );
+}
 
 el('btnCloseRegen').onclick = () => { state.regenNotifications = []; el('regenModal').classList.add('hidden'); };
 
@@ -3132,7 +3197,7 @@ document.addEventListener('keydown', (e) => {
     toggleRightSidebar();
   } else if (e.key === 'Escape') {
     closeAllDropdowns();
-    ['instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal'].forEach((id) => {
+    ['instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal', 'powerModal'].forEach((id) => {
       el(id)?.classList.add('hidden');
     });
   }

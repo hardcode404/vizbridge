@@ -16,6 +16,10 @@ const {
   createLanControlServer
 } = require('./lan-server');
 const {
+  getPowerCommandSpec,
+  executeSystemPowerAction
+} = require('./power-control');
+const {
   generateRandomTailscaleHostname,
   sanitizeTailscaleHostname
 } = require('../tailscale-tunnel');
@@ -104,10 +108,23 @@ test('LAN Control server enforces scrypt password auth, 30-day persistent cookie
 
   let fakeNow = Date.now();
   const port = await findFreePort(new Set(), 18750);
+  const powerCalls = [];
+  const mockPowerExecutor = async (action, opts) => {
+    const res = await executeSystemPowerAction(action, {
+      ...opts,
+      delayMs: 0,
+      runner: async (spec, act) => {
+        powerCalls.push({ action: act, file: spec.file, args: spec.args });
+        return { ok: true };
+      }
+    });
+    return res;
+  };
   let lan = createLanControlServer({
     instanceManager: manager,
     sessionsFilePath: sessionsFile,
-    now: () => fakeNow
+    now: () => fakeNow,
+    powerExecutor: mockPowerExecutor
   });
 
   try {
@@ -185,6 +202,47 @@ test('LAN Control server enforces scrypt password auth, 30-day persistent cookie
     });
     assert.equal(modeRes.status, 200);
     assert.equal(manager.getInstance(inst.id).approvalMode, 'review');
+
+    // Host PC power endpoint: requires auth, confirm=true, and valid action
+    const powerNoAuth = await httpRequest(port, '/api/system/power', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'sleep', confirm: true })
+    });
+    assert.equal(powerNoAuth.status, 401);
+
+    const powerNoConfirm = await httpRequest(port, '/api/system/power', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'sleep' })
+    });
+    assert.equal(powerNoConfirm.status, 400);
+
+    const powerBadAction = await httpRequest(port, '/api/system/power', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'format', confirm: true })
+    });
+    assert.equal(powerBadAction.status, 400);
+
+    for (const act of ['sleep', 'hibernate', 'shutdown']) {
+      const pRes = await httpRequest(port, '/api/system/power', {
+        method: 'POST',
+        headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: act, confirm: true })
+      });
+      assert.equal(pRes.status, 200);
+      assert.equal(pRes.json.ok, true);
+      assert.equal(pRes.json.action, act);
+    }
+    assert.deepEqual(powerCalls.map((c) => c.action), ['sleep', 'hibernate', 'shutdown']);
+
+    // Verify OS command specs directly
+    assert.equal(getPowerCommandSpec('sleep', 'win32').file, 'powershell.exe');
+    assert.deepEqual(getPowerCommandSpec('hibernate', 'win32').args, ['/h']);
+    assert.deepEqual(getPowerCommandSpec('shutdown', 'win32').args, ['/s', '/t', '3']);
+    assert.equal(getPowerCommandSpec('sleep', 'linux').file, 'systemctl');
+    assert.equal(getPowerCommandSpec('sleep', 'darwin').file, 'pmset');
 
     // Persist across server restart (simulate host PC restarting VizBridge)
     await lan.destroy();

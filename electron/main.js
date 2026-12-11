@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage } = require('electron');
 const { InstanceManager } = require('./instance-manager');
 const { createLanControlServer } = require('./lan-server');
+const { executeSystemPowerAction } = require('./power-control');
 
 let mainWindow = null;
 let instanceManager = null;
@@ -441,6 +442,11 @@ function registerIpcHandlers() {
   ipcMain.handle('bridge:revoke-lan-sessions', () => {
     const revoked = lanServer ? lanServer.revokeAllSessions() : 0;
     return { ok: true, revoked, status: lanServer ? lanServer.getStatus() : null };
+  });
+
+  ipcMain.handle('bridge:system-power', async (_event, payload) => {
+    const action = typeof payload === 'string' ? payload : (payload && payload.action);
+    return await executeSystemPowerAction(action, { delayMs: 800 });
   });
 
   ipcMain.handle('bridge:test-external-mcp', async (_event, config) => {

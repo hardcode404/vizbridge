@@ -85,6 +85,16 @@
             <span>Settings</span>
           </span>
         </button>
+
+        <button id="btnOpenPower" class="nav-item">
+          <span class="nav-left">
+            <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+              <line x1="12" y1="2" x2="12" y2="12"></line>
+            </svg>
+            <span>PC Power</span>
+          </span>
+        </button>
       </nav>
     </aside>
 
@@ -1122,6 +1132,46 @@
           <button id="btnSnoozeRotationReminder" type="button" class="btn btn-secondary">Remind in 7 Days</button>
           <button id="btnDoRotationNow" type="button" class="btn btn-primary">Rotate Selected Now</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Host PC Power Controls -->
+  <div id="powerModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3>Host PC Power Controls</h3>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-bottom: 14px;">
+          Available only from this desktop app and your authenticated LAN Mobile dashboard — never accessible from public Tailscale Funnel or MCP AI tools.
+        </p>
+        <div class="ag-group">
+          <div class="ag-row">
+            <div>
+              <div class="ag-label">Sleep PC</div>
+              <div class="ag-sub">Suspend to RAM for fast wake-up</div>
+            </div>
+            <button id="btnPowerSleep" type="button" class="btn btn-secondary btn-sm">Sleep</button>
+          </div>
+          <div class="ag-row">
+            <div>
+              <div class="ag-label">Hibernate PC</div>
+              <div class="ag-sub">Save session to disk and power off</div>
+            </div>
+            <button id="btnPowerHibernate" type="button" class="btn btn-secondary btn-sm">Hibernate</button>
+          </div>
+          <div class="ag-row">
+            <div>
+              <div class="ag-label">Shut Down PC</div>
+              <div class="ag-sub">Gracefully power off this computer</div>
+            </div>
+            <button id="btnPowerShutdown" type="button" class="btn btn-danger-outline btn-sm">Shut Down</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnClosePowerModal" type="button" class="btn btn-secondary">Close</button>
       </div>
     </div>
   </div>

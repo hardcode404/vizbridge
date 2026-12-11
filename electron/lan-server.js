@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { executeSystemPowerAction } = require('./power-control');
 
 const SESSION_COOKIE_NAME = 'vb_lan_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -51,6 +52,10 @@ function isPrivateLanIpv4(ip) {
   return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(ip || ''));
 }
 
+function isVirtualInterfaceName(name) {
+  return /(vethernet|wsl|hyper-v|default switch|docker|vmware|vmnet|virtualbox|vbox|hamachi|zerotier|loopback|bluetooth)/i.test(String(name || ''));
+}
+
 function getLanAddresses(port) {
   const p = Number(port) || 3790;
   const lan = [];
@@ -67,11 +72,17 @@ function getLanAddresses(port) {
         seen.add(info.address);
         const item = { interface: name, ip: info.address, url: `${HTTP_SCHEME}${info.address}:${p}` };
         if (isTailscaleIpv4(info.address)) tailscale.push(item);
-        else if (isPrivateLanIpv4(info.address)) lan.push(item);
+        else if (isPrivateLanIpv4(info.address) && !isVirtualInterfaceName(name)) lan.push(item);
         else other.push(item);
       }
     }
   } catch (e) {}
+
+  // Prefer 192.168.x.x / 10.x.x.x physical Wi-Fi or Ethernet adapters first
+  lan.sort((a, b) => {
+    const score = (x) => (x.ip.startsWith('192.168.') ? 0 : x.ip.startsWith('10.') ? 1 : 2);
+    return score(a) - score(b);
+  });
 
   return {
     localUrl: `${HTTP_SCHEME}${LOOPBACK_HOST}:${p}`,
@@ -132,7 +143,8 @@ function createLanControlServer({
   sessionsFilePath,
   uiDir = path.join(__dirname, '..', 'ui'),
   imagesDir = path.join(__dirname, '..', 'images'),
-  now = () => Date.now()
+  now = () => Date.now(),
+  powerExecutor = executeSystemPowerAction
 }) {
   let server = null;
   let runningPort = 0;
@@ -494,6 +506,22 @@ function createLanControlServer({
         sendJson(res, result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+      }
+      return;
+    }
+
+    // Host PC Power Controls (strictly LAN Control & Desktop App only — never exposed to MCP/Tailscale Funnel)
+    if (method === 'POST' && pathname === '/api/system/power') {
+      try {
+        const body = await readJsonBody(req);
+        if (body.confirm !== true) {
+          sendJson(res, 400, { ok: false, error: 'Explicit confirmation (confirm: true) is required.' });
+          return;
+        }
+        const result = await powerExecutor(body.action, { delayMs: 800 });
+        sendJson(res, result && result.ok ? 200 : 400, result || { ok: false, error: 'Power action failed' });
+      } catch (err) {
+        sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
       }
       return;
     }

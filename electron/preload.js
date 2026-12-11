@@ -83,6 +83,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   getLanStatus: () => ipcRenderer.invoke('bridge:get-lan-status'),
   setLanPassword: (password) => ipcRenderer.invoke('bridge:set-lan-password', password),
   revokeLanSessions: () => ipcRenderer.invoke('bridge:revoke-lan-sessions'),
+  systemPower: (action) => ipcRenderer.invoke('bridge:system-power', action),
   testExternalMcp: (config) => ipcRenderer.invoke('bridge:test-external-mcp', config),
 
   onInstanceUpdated: (cb) => {

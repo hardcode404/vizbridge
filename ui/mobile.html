@@ -854,10 +854,46 @@
       });
     }
 
+    function buildPowerCardHtml() {
+      return `
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Host PC Power</span>
+            <span class="muted">LAN / App only</span>
+          </div>
+          <div class="btn-row-3">
+            <button id="mBtnPowerSleep" class="btn btn-secondary btn-sm" type="button">Sleep</button>
+            <button id="mBtnPowerHibernate" class="btn btn-secondary btn-sm" type="button">Hibernate</button>
+            <button id="mBtnPowerShutdown" class="btn btn-danger-outline btn-sm" type="button">Shut Down</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function bindPowerCardButtons() {
+      const wire = (id, action, title, msg) => {
+        const btn = $(id);
+        if (!btn) return;
+        btn.onclick = () => {
+          openConfirm(title, msg, async () => {
+            const res = await api('/api/system/power', {
+              method: 'POST',
+              body: JSON.stringify({ action, confirm: true })
+            });
+            showToast(res && res.label ? `${res.label} triggered…` : 'Power command sent');
+          });
+        };
+      };
+      wire('mBtnPowerSleep', 'sleep', 'Sleep Host PC?', 'Put the host PC to sleep now? VizBridge and LAN access will pause until the PC wakes up.');
+      wire('mBtnPowerHibernate', 'hibernate', 'Hibernate Host PC?', 'Save the host PC session to disk and hibernate now?');
+      wire('mBtnPowerShutdown', 'shutdown', 'Shut Down Host PC?', 'Shut down the host PC in 3 seconds? Unsaved work on the PC may be lost.');
+    }
+
     function renderOverview(inst) {
       const sec = $('tab-overview');
       if (!inst) {
-        sec.innerHTML = '<div class="empty-box">No instances configured on the host PC yet.</div>';
+        sec.innerHTML = `<div class="empty-box">No instances configured on the host PC yet.</div>${buildPowerCardHtml()}`;
+        bindPowerCardButtons();
         return;
       }
       const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
@@ -935,6 +971,8 @@
           ` : ''}
           ${sessExp ? `<div class="muted" style="text-align:center;">Mobile session valid until ${esc(sessExp)}</div>` : ''}
         </div>
+
+        ${buildPowerCardHtml()}
       `;
 
       $('mBtnRun').onclick = async () => {
@@ -990,6 +1028,7 @@
           );
         };
       }
+      bindPowerCardButtons();
     }
 
     function renderChats(inst) {

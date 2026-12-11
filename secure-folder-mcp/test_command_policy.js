@@ -46,3 +46,18 @@ test('existing rules keep working', () => {
   assert.strictEqual(classify('rm -rf build').level, 'confirm');
   assert.strictEqual(classify('npm test').level, 'allow');
 });
+
+test('machine power commands (sleep, hibernate, shutdown) are always blocked in MCP shell', () => {
+  for (const cmd of [
+    'shutdown /s /t 0',
+    'shutdown /h',
+    'Stop-Computer -Force',
+    'rundll32.exe powrprof.dll,SetSuspendState 0,1,0',
+    '[System.Windows.Forms.Application]::SetSuspendState("Suspend", $false, $false)',
+    'systemctl suspend',
+    'systemctl hibernate',
+    'pmset sleepnow'
+  ]) {
+    assert.strictEqual(classify(cmd).level, 'block', cmd);
+  }
+});
