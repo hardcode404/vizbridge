@@ -76,6 +76,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   resetContextMeter: (id, conversationId = '') => ipcRenderer.invoke('bridge:reset-context-meter', { id, conversationId }),
   pickBrandIcon: () => ipcRenderer.invoke('bridge:pick-brand-icon'),
   stopCommand: (id, cmdId) => ipcRenderer.invoke('bridge:stop-command', { id, cmdId }),
+  getCommandOutput: (id, cmdId) => ipcRenderer.invoke('bridge:get-command-output', { id, cmdId }),
   getSettings: () => ipcRenderer.invoke('bridge:get-settings'),
   updateSettings: (patch, applyModeToExisting = false) =>
     ipcRenderer.invoke('bridge:update-settings', { patch, applyModeToExisting }),
@@ -93,6 +94,11 @@ contextBridge.exposeInMainWorld('bridgeApi', {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on('bridge:instance-log', handler);
     return () => ipcRenderer.removeListener('bridge:instance-log', handler);
+  },
+  onCommandOutput: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on('bridge:instance-cmd-output', handler);
+    return () => ipcRenderer.removeListener('bridge:instance-cmd-output', handler);
   },
   onInstanceDeleted: (cb) => {
     const handler = (_e, id) => cb(id);

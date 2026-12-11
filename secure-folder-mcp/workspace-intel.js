@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 const { getVizBridgeHomeDir } = require('./home-dir');
 
 const RULE_CANDIDATES = [
@@ -342,22 +342,82 @@ function deleteConversationSnapshots(bridgeHomeDir, convId) {
   } catch (e) {}
 }
 
+function parsePorcelainBranchStatus(stdout) {
+  const lines = String(stdout || '').split(/\r?\n/).filter(Boolean);
+  if (!lines.length) return { isRepo: true, branch: '', dirtyCount: 0 };
+  let branch = '';
+  let dirtyCount = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i === 0 && line.startsWith('## ')) {
+      const header = line.slice(3).trim();
+      const unborn = header.match(/^(?:No commits yet on|Initial commit on)\s+(.+)$/i);
+      if (unborn) {
+        branch = unborn[1].trim();
+      } else if (/^HEAD\s*\(/i.test(header)) {
+        branch = 'HEAD';
+      } else {
+        branch = header.split('...')[0].split(/\s+/)[0].trim();
+      }
+      continue;
+    }
+    dirtyCount++;
+  }
+  return { isRepo: true, branch, dirtyCount };
+}
+
+function hasGitAncestor(folderPath) {
+  let cur = path.resolve(String(folderPath || ''));
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      if (fs.existsSync(path.join(cur, '.git'))) return true;
+    } catch (e) {}
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 function getFolderGitStatus(folderPath) {
-  if (!folderPath || !fs.existsSync(folderPath)) {
+  if (!folderPath || !fs.existsSync(folderPath) || !hasGitAncestor(folderPath)) {
     return { isRepo: false, branch: '', dirtyCount: 0 };
   }
   try {
-    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-      cwd: folderPath, timeout: 1500, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']
-    }).trim();
-    const porcelain = execFileSync('git', ['status', '--porcelain'], {
+    const out = execFileSync('git', ['status', '--porcelain=v1', '--branch'], {
       cwd: folderPath, timeout: 1500, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']
     });
-    const dirtyCount = porcelain ? porcelain.split(/\r?\n/).filter(Boolean).length : 0;
-    return { isRepo: true, branch, dirtyCount };
+    return parsePorcelainBranchStatus(out);
   } catch (e) {
     return { isRepo: false, branch: '', dirtyCount: 0 };
   }
+}
+
+function getFolderGitStatusAsync(folderPath) {
+  return new Promise((resolve) => {
+    if (!folderPath) {
+      resolve({ isRepo: false, branch: '', dirtyCount: 0 });
+      return;
+    }
+    fs.access(folderPath, fs.constants.F_OK, (accessErr) => {
+      if (accessErr || !hasGitAncestor(folderPath)) {
+        resolve({ isRepo: false, branch: '', dirtyCount: 0 });
+        return;
+      }
+      execFile(
+        'git',
+        ['status', '--porcelain=v1', '--branch'],
+        { cwd: folderPath, timeout: 2000, maxBuffer: 512 * 1024, encoding: 'utf8', windowsHide: true },
+        (err, stdout) => {
+          if (err) {
+            resolve({ isRepo: false, branch: '', dirtyCount: 0 });
+            return;
+          }
+          resolve(parsePorcelainBranchStatus(stdout));
+        }
+      );
+    });
+  });
 }
 
 module.exports = {
@@ -372,5 +432,6 @@ module.exports = {
   saveStepSnapshot,
   loadStepSnapshot,
   deleteConversationSnapshots,
-  getFolderGitStatus
+  getFolderGitStatus,
+  getFolderGitStatusAsync
 };

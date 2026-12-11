@@ -61,9 +61,20 @@ const state = {
   convModalMode: null,
   instInstrEditId: null,
   activeCmdLog: null,
+  cmdFullOutputCache: new Map(), // `${instId}::${cmdId}` -> full output string
+  lastRightSidebarKey: '',
   pendingBrandIcon: '',
   regenNotifications: []
 };
+
+let pendingRenderRaf = null;
+function scheduleRenderAll() {
+  if (pendingRenderRaf !== null) return;
+  pendingRenderRaf = window.requestAnimationFrame(() => {
+    pendingRenderRaf = null;
+    renderAll({ fromScheduled: true });
+  });
+}
 
 const el = (id) => document.getElementById(id);
 
@@ -261,8 +272,12 @@ function toggleLeftSidebar(force) {
 }
 
 function toggleRightSidebar(force) {
+  const wasCollapsed = state.rightCollapsed;
   state.rightCollapsed = typeof force === 'boolean' ? force : !state.rightCollapsed;
   syncSidebarLayout();
+  if (wasCollapsed && !state.rightCollapsed) {
+    renderRightSidebar();
+  }
 }
 
 function closeAllDropdowns() {
@@ -1199,7 +1214,32 @@ async function toggleStepDiff(convId, stepId, instId = '') {
   renderRightSidebar();
 }
 
-function renderRightSidebar() {
+function computeRightSidebarKey(p, liveConv, inst) {
+  if (state.rightCollapsed) return 'collapsed';
+  if (!p) return 'empty';
+  if (p.kind === 'conv' && liveConv) {
+    const steps = Array.isArray(liveConv.steps) ? liveConv.steps : [];
+    const revertedCount = steps.reduce((acc, s) => acc + (s.reverted ? 1 : 0), 0);
+    const plan = Array.isArray(liveConv.plan) ? liveConv.plan : [];
+    const donePlan = plan.reduce((acc, item) => acc + (item.completed ? 1 : 0), 0);
+    const pinned = inst ? getPinnedIdsSet(inst).has(liveConv.id) : false;
+    const tok = (liveConv.contextUsage && liveConv.contextUsage.tokens) || 0;
+    return [
+      'conv', inst ? inst.id : '', liveConv.id, state.rightTab,
+      liveConv.title || '', liveConv.updatedAt || 0,
+      steps.length, revertedCount, plan.length, donePlan,
+      tok, pinned ? 1 : 0, (p.markdown || '').length,
+      state.expandedDiffSteps.size, state.stepDiffCache.size
+    ].join('|');
+  }
+  return [p.kind, p.id || '', p.folder || '', state.rightTab, (p.markdown || '').length].join('|');
+}
+
+function renderRightSidebar({ skipIfUnchanged = false } = {}) {
+  if (state.rightCollapsed) {
+    state.lastRightSidebarKey = 'collapsed';
+    return;
+  }
   const p = state.rightPreview;
   const badges = el('rightBadges');
   const titleEl = el('rightTitle');
@@ -1207,6 +1247,20 @@ function renderRightSidebar() {
   const subTabs = el('rightSubTabs');
   const body = el('rightBody');
   const footer = el('rightFooter');
+
+  // Refresh live conversation reference if previewing a conversation
+  let liveConv = p ? p.data : null;
+  const inst = getSelectedInstance();
+  if (p && p.kind === 'conv' && inst) {
+    const found = (inst.conversations || []).find((c) => c.id === p.id);
+    if (found) liveConv = found;
+  }
+
+  const nextKey = computeRightSidebarKey(p, liveConv, inst);
+  if (skipIfUnchanged && nextKey === state.lastRightSidebarKey) {
+    return;
+  }
+  state.lastRightSidebarKey = nextKey;
 
   if (!p) {
     badges.innerHTML = '';
@@ -1221,14 +1275,6 @@ function renderRightSidebar() {
       </div>
     `;
     return;
-  }
-
-  // Refresh live conversation reference if previewing a conversation
-  let liveConv = p.data;
-  const inst = getSelectedInstance();
-  if (p.kind === 'conv' && inst) {
-    const found = (inst.conversations || []).find((c) => c.id === p.id);
-    if (found) liveConv = found;
   }
 
   if (p.kind === 'conv') {
@@ -1709,9 +1755,39 @@ function openRuleEditorModal(fileName = 'AGENTS.md', content = '') {
 // ==========================================
 // TAB 3: COMMANDS & TAB 4: LOGS
 // ==========================================
-function formatCommandLogText(cmd) {
+function getEffectiveCommandOutput(instId, cmd) {
+  if (!cmd) return '';
+  const key = `${instId}::${cmd.id}`;
+  if (state.cmdFullOutputCache.has(key)) {
+    return state.cmdFullOutputCache.get(key) || '';
+  }
+  return typeof cmd.output === 'string' ? cmd.output : '';
+}
+
+async function ensureFullCommandOutput(instId, cmd) {
+  if (!cmd) return '';
+  const key = `${instId}::${cmd.id}`;
+  if (!cmd.outputTruncated && !state.cmdFullOutputCache.has(key)) {
+    return typeof cmd.output === 'string' ? cmd.output : '';
+  }
+  if (typeof window.bridgeApi.getCommandOutput === 'function') {
+    try {
+      const full = await window.bridgeApi.getCommandOutput(instId, cmd.id);
+      if (full && typeof full.output === 'string') {
+        state.cmdFullOutputCache.set(key, full.output);
+        cmd.output = full.output;
+        cmd.outputTruncated = false;
+        return full.output;
+      }
+    } catch (e) {}
+  }
+  return getEffectiveCommandOutput(instId, cmd);
+}
+
+function formatCommandLogText(cmd, instId = '') {
   const header = `Command: ${cmd.command}\nStatus: ${cmd.status}${cmd.code !== null ? ` (exit ${cmd.code})` : ''}\nStarted: ${formatTime(cmd.startTime)}${cmd.endTime ? ` · Ended: ${formatTime(cmd.endTime)}` : ''}`;
-  const body = cmd.output && cmd.output.trim() ? cmd.output : '(No output captured yet)';
+  const out = instId ? getEffectiveCommandOutput(instId, cmd) : (cmd.output || '');
+  const body = out && out.trim() ? out : '(No output captured yet)';
   return `${header}\n\n${body}`;
 }
 
@@ -1723,7 +1799,8 @@ function updateCmdLogModalIfOpen(inst) {
   el('cmdLogMeta').textContent = `Status: ${cmd.status}${cmd.code !== null ? ` (exit ${cmd.code})` : ''} · Started: ${formatTime(cmd.startTime)}`;
   const pre = el('cmdLogContent');
   const wasAtBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
-  pre.textContent = cmd.output && cmd.output.length ? cmd.output : '(No output captured yet)';
+  const out = getEffectiveCommandOutput(inst.id, cmd);
+  pre.textContent = out && out.length ? out : '(No output captured yet)';
   if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
   el('btnCmdLogStop').classList.toggle('hidden', cmd.status !== 'running');
 }
@@ -1757,12 +1834,20 @@ function renderCommandsTab(inst) {
         ${isRunning ? '<button class="btn btn-danger btn-xs btn-cmd-stop">Stop</button>' : ''}
       </div>
     `;
-    row.querySelector('.btn-cmd-view').onclick = () => {
+    row.querySelector('.btn-cmd-view').onclick = async () => {
       state.activeCmdLog = { instId: inst.id, cmdId: cmd.id };
       updateCmdLogModalIfOpen(inst);
       el('cmdLogModal').classList.remove('hidden');
+      if (cmd.outputTruncated || !state.cmdFullOutputCache.has(`${inst.id}::${cmd.id}`)) {
+        await ensureFullCommandOutput(inst.id, cmd);
+        updateCmdLogModalIfOpen(inst);
+      }
     };
-    row.querySelector('.btn-cmd-copy').onclick = async () => { await window.bridgeApi.copyText(formatCommandLogText(cmd)); showToast('Copied command log'); };
+    row.querySelector('.btn-cmd-copy').onclick = async () => {
+      await ensureFullCommandOutput(inst.id, cmd);
+      await window.bridgeApi.copyText(formatCommandLogText(cmd, inst.id));
+      showToast('Copied command log');
+    };
     if (isRunning) {
       row.querySelector('.btn-cmd-stop').onclick = async () => { await window.bridgeApi.stopCommand(inst.id, cmd.id); showToast('Stop signal sent', 'info'); };
     }
@@ -1771,13 +1856,39 @@ function renderCommandsTab(inst) {
   updateCmdLogModalIfOpen(inst);
 }
 
+function logMatchesFilter(entry) {
+  if (state.logFilter === 'all') return true;
+  if (state.logFilter === 'error') return entry.level === 'error' || entry.level === 'warn';
+  return entry.source === state.logFilter;
+}
+
+function buildLogLineElement(entry) {
+  const row = document.createElement('div');
+  row.className = 'log-line';
+  row.innerHTML = `
+    <span class="log-ts">${formatTime(entry.ts)}</span>
+    <span class="log-src ${escapeHtml(entry.source)}">[${escapeHtml(entry.source.toUpperCase())}]</span>
+    <span class="log-msg ${escapeHtml(entry.level)}">${escapeHtml(entry.message)}</span>
+  `;
+  return row;
+}
+
+function appendLogEntryToDom(entry) {
+  if (!logMatchesFilter(entry)) return;
+  const box = el('logsContainer');
+  if (!box) return;
+  const emptyNotice = box.querySelector(':scope > .muted');
+  if (emptyNotice) emptyNotice.remove();
+  box.appendChild(buildLogLineElement(entry));
+  while (box.childElementCount > 500) {
+    box.firstElementChild.remove();
+  }
+  if (el('chkAutoScroll')?.checked) box.scrollTop = box.scrollHeight;
+}
+
 function renderLogsTab(inst) {
   const box = el('logsContainer');
-  const filtered = inst.logs.filter((entry) => {
-    if (state.logFilter === 'all') return true;
-    if (state.logFilter === 'error') return entry.level === 'error' || entry.level === 'warn';
-    return entry.source === state.logFilter;
-  });
+  const filtered = inst.logs.filter(logMatchesFilter);
   if (!filtered.length) {
     box.innerHTML = `<div class="muted">No logs matching filter.</div>`;
     return;
@@ -1921,6 +2032,20 @@ function syncTabButtons() {
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
 }
 
+function renderActiveTabPanel(inst) {
+  if (!inst) return;
+  if (state.activeTab === 'conversations') {
+    renderConversationsTab(inst);
+  } else if (state.activeTab === 'intel') {
+    renderIntelTab();
+  } else if (state.activeTab === 'commands') {
+    renderCommandsTab(inst);
+  } else if (state.activeTab === 'logs') {
+    renderLogsTab(inst);
+  }
+  updateCmdLogModalIfOpen(inst);
+}
+
 function renderMainView() {
   if (state.viewMode === 'archive') {
     el('emptyState').classList.add('hidden');
@@ -1945,10 +2070,7 @@ function renderMainView() {
   renderHeaderAndConnection(inst);
   renderApprovals(inst);
   renderTunnelBanner(inst);
-  renderConversationsTab(inst);
-  renderIntelTab();
-  renderCommandsTab(inst);
-  renderLogsTab(inst);
+  renderActiveTabPanel(inst);
 
   const { convs } = getFilteredConversationsAndCheckpoints(inst);
   el('tabBadgeConversations').textContent = String(convs.length);
@@ -1956,7 +2078,7 @@ function renderMainView() {
   el('tabBadgeLogs').textContent = String(inst.logs.length);
 }
 
-function renderAll() {
+function renderAll({ fromScheduled = false } = {}) {
   if (state.instances.length > 0 && !getSelectedInstance()) {
     state.selectedId = state.instances[0].id;
     state.folderFilter = state.instances[0].projectDir;
@@ -1965,7 +2087,7 @@ function renderAll() {
   syncSidebarLayout();
   renderSidebar();
   renderMainView();
-  renderRightSidebar();
+  renderRightSidebar({ skipIfUnchanged: fromScheduled });
 }
 
 // ==========================================
@@ -2761,7 +2883,11 @@ el('btnCmdLogCopy').onclick = async () => {
   if (!state.activeCmdLog) return;
   const inst = state.instances.find((i) => i.id === state.activeCmdLog.instId);
   const cmd = inst && inst.commands.find((c) => c.id === state.activeCmdLog.cmdId);
-  if (cmd) { await window.bridgeApi.copyText(formatCommandLogText(cmd)); showToast('Copied command log'); }
+  if (cmd) {
+    await ensureFullCommandOutput(inst.id, cmd);
+    await window.bridgeApi.copyText(formatCommandLogText(cmd, inst.id));
+    showToast('Copied command log');
+  }
 };
 el('btnCmdLogStop').onclick = async () => { if (state.activeCmdLog) { await window.bridgeApi.stopCommand(state.activeCmdLog.instId, state.activeCmdLog.cmdId); showToast('Stop signal sent', 'info'); } };
 
@@ -2862,9 +2988,12 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.onclick = () => {
     state.activeTab = btn.dataset.tab;
     syncTabButtons();
-    if (state.activeTab === 'intel') {
-      const i = getSelectedInstance();
-      if (i) refreshIntelForCurrentFilter(i);
+    const i = getSelectedInstance();
+    if (i) {
+      renderActiveTabPanel(i);
+      if (state.activeTab === 'intel') {
+        refreshIntelForCurrentFilter(i);
+      }
     }
   };
 });
@@ -3021,8 +3150,35 @@ window.bridgeApi.onInstanceUpdated((updated) => {
       refreshIntelForCurrentFilter(updated);
     }
   }
-  renderAll();
+  scheduleRenderAll();
 });
+
+if (typeof window.bridgeApi.onCommandOutput === 'function') {
+  window.bridgeApi.onCommandOutput(({ instanceId, cmdId, chunk }) => {
+    if (!chunk) return;
+    const key = `${instanceId}::${cmdId}`;
+    const inst = state.instances.find((i) => i.id === instanceId);
+    const cmd = inst && Array.isArray(inst.commands) ? inst.commands.find((c) => c.id === cmdId) : null;
+    if (cmd) {
+      cmd.output = ((cmd.output || '') + String(chunk)).slice(-60000);
+    }
+    if (state.cmdFullOutputCache.has(key)) {
+      const merged = ((state.cmdFullOutputCache.get(key) || '') + String(chunk)).slice(-60000);
+      state.cmdFullOutputCache.set(key, merged);
+    }
+    if (state.activeCmdLog && state.activeCmdLog.instId === instanceId && state.activeCmdLog.cmdId === cmdId) {
+      const pre = el('cmdLogContent');
+      if (pre) {
+        const wasAtBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+        const nextText = state.cmdFullOutputCache.has(key)
+          ? state.cmdFullOutputCache.get(key)
+          : (cmd ? cmd.output : String(chunk));
+        pre.textContent = nextText || '(No output captured yet)';
+        if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
+      }
+    }
+  });
+}
 
 window.bridgeApi.onInstanceLog(({ instanceId, entry }) => {
   const inst = state.instances.find((i) => i.id === instanceId);
@@ -3031,7 +3187,7 @@ window.bridgeApi.onInstanceLog(({ instanceId, entry }) => {
   if (inst.logs.length > 500) inst.logs.shift();
   if (state.viewMode === 'instance' && state.selectedId === instanceId) {
     el('tabBadgeLogs').textContent = String(inst.logs.length);
-    if (state.activeTab === 'logs') renderLogsTab(inst);
+    if (state.activeTab === 'logs') appendLogEntryToDom(entry);
   }
 });
 

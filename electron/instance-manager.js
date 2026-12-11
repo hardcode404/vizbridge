@@ -31,8 +31,14 @@ const {
   loadStepSnapshot,
   saveStepSnapshot,
   deleteConversationSnapshots,
-  getFolderGitStatus
+  getFolderGitStatus,
+  getFolderGitStatusAsync
 } = require('../secure-folder-mcp/workspace-intel');
+
+const GIT_CACHE_TTL_MS = 12000;
+const CONV_SAVE_DEBOUNCE_MS = 450;
+const CMD_OUTPUT_BATCH_MS = 80;
+const CMD_INLINE_OUTPUT_LIMIT = 2000;
 
 const DEFAULT_SETTINGS = {
   brandTitle: 'VizBridge',
@@ -178,6 +184,10 @@ class InstanceManager extends EventEmitter {
     this.isShuttingDown = false;
     this.nextRevertReqId = 1;
     this.pendingReverts = new Map();
+    this.gitStatusCache = new Map(); // folderLower -> { status, updatedAt, inflight }
+    this.checkpointCache = new Map(); // folderLower -> { dirMtimeMs, idxMtimeMs, entries }
+    this.convSaveTimers = new Map(); // instId -> timeout
+    this.cmdOutputBatches = new Map(); // instId::cmdId -> { instanceId, cmdId, chunk, timer }
     this._ensureDirs();
     this._loadSettings();
     this._loadArchivedConversations();
@@ -412,7 +422,38 @@ class InstanceManager extends EventEmitter {
     } catch (e) {}
   }
 
-  _saveConversationsForInstance(inst) {
+  _saveConversationsForInstance(inst, { immediate = true } = {}) {
+    if (!inst || !inst.config || !inst.config.id) return;
+    const id = inst.config.id;
+    if (!immediate) {
+      if (this.convSaveTimers.has(id)) return;
+      const timer = setTimeout(() => {
+        this.convSaveTimers.delete(id);
+        const live = this.instances.get(id);
+        if (live) this._saveConversationsForInstanceNow(live);
+      }, CONV_SAVE_DEBOUNCE_MS);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.convSaveTimers.set(id, timer);
+      return;
+    }
+    const existing = this.convSaveTimers.get(id);
+    if (existing) {
+      clearTimeout(existing);
+      this.convSaveTimers.delete(id);
+    }
+    this._saveConversationsForInstanceNow(inst);
+  }
+
+  _flushAllConversationSaves() {
+    for (const [id, timer] of Array.from(this.convSaveTimers.entries())) {
+      clearTimeout(timer);
+      this.convSaveTimers.delete(id);
+      const inst = this.instances.get(id);
+      if (inst) this._saveConversationsForInstanceNow(inst);
+    }
+  }
+
+  _saveConversationsForInstanceNow(inst) {
     try {
       this._ensureDirs();
       const list = Array.from(inst.conversations.values()).map((c) => ({
@@ -467,15 +508,47 @@ class InstanceManager extends EventEmitter {
     } catch (e) {}
   }
 
-  _collectCheckpointsForInstance(inst) {
+  _invalidateCheckpointCache(folderOrFolders = null) {
+    if (!folderOrFolders) {
+      this.checkpointCache.clear();
+      return;
+    }
+    const list = Array.isArray(folderOrFolders) ? folderOrFolders : [folderOrFolders];
+    for (const f of list) {
+      if (!f) continue;
+      this.checkpointCache.delete(path.resolve(String(f)).toLowerCase());
+    }
+  }
+
+  _getCachedCheckpointsForFolder(folder, { forceRefresh = false } = {}) {
+    if (!folder) return [];
+    const resolved = path.resolve(String(folder));
+    const key = resolved.toLowerCase();
+    const comp = this._getCompactorFor(resolved);
+    const dir = comp.storeDirFor ? comp.storeDirFor(resolved) : '';
+    let dirMtimeMs = -1;
+    let idxMtimeMs = -1;
+    if (dir) {
+      try { dirMtimeMs = fs.statSync(dir).mtimeMs; } catch (e) {}
+      try { idxMtimeMs = fs.statSync(path.join(dir, 'index.json')).mtimeMs; } catch (e) {}
+    }
+    const cached = this.checkpointCache.get(key);
+    if (!forceRefresh && cached && cached.dirMtimeMs === dirMtimeMs && cached.idxMtimeMs === idxMtimeMs) {
+      return cached.entries;
+    }
+    const entries = comp.listCheckpointEntries(resolved);
+    this.checkpointCache.set(key, { dirMtimeMs, idxMtimeMs, entries });
+    return entries;
+  }
+
+  _collectCheckpointsForInstance(inst, { forceRefresh = false } = {}) {
     const folders = Array.isArray(inst.config.folders) && inst.config.folders.length
       ? inst.config.folders
       : [inst.config.projectDir];
     const seen = new Set();
     const all = [];
     for (const folder of folders) {
-      const comp = this._getCompactorFor(folder);
-      const entries = comp.listCheckpointEntries(folder);
+      const entries = this._getCachedCheckpointsForFolder(folder, { forceRefresh });
       for (const e of entries) {
         const key = `${folder.toLowerCase()}::${e.id}`;
         if (seen.has(key)) continue;
@@ -484,6 +557,110 @@ class InstanceManager extends EventEmitter {
       }
     }
     return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }
+
+  _getCachedFolderGitStatus(folderPath, { triggerRefresh = true } = {}) {
+    if (!folderPath) return { isRepo: false, branch: '', dirtyCount: 0 };
+    const resolved = path.resolve(String(folderPath));
+    const key = resolved.toLowerCase();
+    const now = Date.now();
+    const cached = this.gitStatusCache.get(key);
+    if (cached && (now - cached.updatedAt) < GIT_CACHE_TTL_MS) {
+      return cached.status;
+    }
+    if (triggerRefresh && !this.isShuttingDown) {
+      this._refreshFolderGitStatus(resolved, { force: false });
+    }
+    return cached ? cached.status : { isRepo: false, branch: '', dirtyCount: 0 };
+  }
+
+  _refreshFolderGitStatus(folderPath, { force = false } = {}) {
+    if (!folderPath || this.isShuttingDown) return Promise.resolve(null);
+    const resolved = path.resolve(String(folderPath));
+    const key = resolved.toLowerCase();
+    const existing = this.gitStatusCache.get(key);
+    const now = Date.now();
+    if (existing && existing.inflight) return existing.inflight;
+    if (!force && existing && (now - existing.updatedAt) < GIT_CACHE_TTL_MS) {
+      return Promise.resolve(existing.status);
+    }
+
+    const prev = existing ? existing.status : null;
+    const p = getFolderGitStatusAsync(resolved).then((status) => {
+      const doneAt = Date.now();
+      this.gitStatusCache.set(key, { status, updatedAt: doneAt, inflight: null });
+      if (this.isShuttingDown) return status;
+      const changed = !prev ||
+        prev.isRepo !== status.isRepo ||
+        prev.branch !== status.branch ||
+        prev.dirtyCount !== status.dirtyCount;
+      if (changed) {
+        for (const inst of this.instances.values()) {
+          const folders = Array.isArray(inst.config.folders) ? inst.config.folders : [inst.config.projectDir];
+          if (folders.some((f) => path.resolve(String(f)).toLowerCase() === key)) {
+            this._emitState(inst.config.id);
+          }
+        }
+      }
+      return status;
+    }).catch(() => {
+      const cur = this.gitStatusCache.get(key);
+      if (cur) cur.inflight = null;
+      return prev || { isRepo: false, branch: '', dirtyCount: 0 };
+    });
+
+    this.gitStatusCache.set(key, {
+      status: prev || { isRepo: false, branch: '', dirtyCount: 0 },
+      updatedAt: existing ? existing.updatedAt : 0,
+      inflight: p
+    });
+    return p;
+  }
+
+  _queueCmdOutputEmit(inst, cmdId, chunk) {
+    if (!inst || !cmdId || !chunk) return;
+    const instanceId = inst.config.id;
+    const key = `${instanceId}::${cmdId}`;
+    let batch = this.cmdOutputBatches.get(key);
+    if (!batch) {
+      batch = { instanceId, cmdId, chunk: '', timer: null };
+      this.cmdOutputBatches.set(key, batch);
+    }
+    batch.chunk += String(chunk);
+    if (batch.chunk.length > 60000) {
+      batch.chunk = batch.chunk.slice(-60000);
+    }
+    if (!batch.timer) {
+      batch.timer = setTimeout(() => {
+        this._flushCmdOutputEmit(instanceId, cmdId);
+      }, CMD_OUTPUT_BATCH_MS);
+      if (typeof batch.timer.unref === 'function') batch.timer.unref();
+    }
+  }
+
+  _flushCmdOutputEmit(instanceId, cmdId) {
+    const key = `${instanceId}::${cmdId}`;
+    const batch = this.cmdOutputBatches.get(key);
+    if (!batch) return;
+    if (batch.timer) clearTimeout(batch.timer);
+    this.cmdOutputBatches.delete(key);
+    if (!batch.chunk) return;
+    const inst = this.instances.get(instanceId);
+    const cmd = inst ? inst.commands.get(String(cmdId)) : null;
+    this.emit('instance-cmd-output', {
+      instanceId,
+      cmdId: String(cmdId),
+      chunk: batch.chunk,
+      outputLength: cmd && typeof cmd.output === 'string' ? cmd.output.length : batch.chunk.length
+    });
+  }
+
+  _clearCmdOutputBatchesForInstance(instanceId) {
+    for (const [key, batch] of Array.from(this.cmdOutputBatches.entries())) {
+      if (instanceId && batch.instanceId !== instanceId) continue;
+      if (batch.timer) clearTimeout(batch.timer);
+      this.cmdOutputBatches.delete(key);
+    }
   }
 
   _syncConversationsFromCheckpoints(inst, checkpoints) {
@@ -695,7 +872,7 @@ class InstanceManager extends EventEmitter {
     };
   }
 
-  _serializeInstance(inst) {
+  _serializeInstance(inst, { includeFullCommandOutput = false } = {}) {
     const c = inst.config;
     const activeUrl = inst.publicUrl || c.lastPublicUrl || '';
     const mcpUrl = activeUrl ? `${activeUrl}/mcp?token=${c.authToken}` : '';
@@ -734,8 +911,19 @@ class InstanceManager extends EventEmitter {
     const folderGit = {};
     const foldersList = Array.isArray(c.folders) ? c.folders : [c.projectDir];
     for (const f of foldersList) {
-      folderGit[f] = getFolderGitStatus(f);
+      folderGit[f] = this._getCachedFolderGitStatus(f);
     }
+
+    const commandsList = Array.from(inst.commands.values()).map((cmd) => {
+      const full = typeof cmd.output === 'string' ? cmd.output : '';
+      const truncated = !includeFullCommandOutput && full.length > CMD_INLINE_OUTPUT_LIMIT;
+      return {
+        ...cmd,
+        output: truncated ? full.slice(-CMD_INLINE_OUTPUT_LIMIT) : full,
+        outputLength: full.length,
+        outputTruncated: truncated
+      };
+    });
 
     return {
       id: c.id,
@@ -772,7 +960,7 @@ class InstanceManager extends EventEmitter {
       conversations: conversationsList,
       checkpoints,
       contextUsage: inst.contextUsage,
-      commands: Array.from(inst.commands.values()),
+      commands: commandsList,
       approvals: inst.approvals
     };
   }
@@ -1314,7 +1502,7 @@ class InstanceManager extends EventEmitter {
           ratio,
           lastCallAt: tokens > 0 ? Date.now() : 0
         };
-        this._saveConversationsForInstance(inst);
+        this._saveConversationsForInstance(inst, { immediate: false });
       }
       this._emitState(id);
     } else if (msg.type === 'activity') {
@@ -1373,6 +1561,7 @@ class InstanceManager extends EventEmitter {
       });
       if (inst.history.length > 300) inst.history.length = 300;
       this._saveHistoryForInstance(inst);
+      this._refreshFolderGitStatus(inst.config.projectDir, { force: true });
       this._emitState(inst.config.id);
     } else if (evt.kind === 'cmd-start') {
       inst.commands.set(String(evt.id), {
@@ -1391,11 +1580,13 @@ class InstanceManager extends EventEmitter {
     } else if (evt.kind === 'cmd-output') {
       const cmd = inst.commands.get(String(evt.id));
       if (cmd && evt.chunk) {
-        cmd.output = (cmd.output || '') + String(evt.chunk);
+        const chunkStr = String(evt.chunk);
+        cmd.output = (cmd.output || '') + chunkStr;
         if (cmd.output.length > 60000) {
           cmd.output = cmd.output.slice(-60000);
         }
-        this._emitState(inst.config.id);
+        // Stream batched cmd-output directly without re-serializing full app state
+        this._queueCmdOutputEmit(inst, String(evt.id), chunkStr);
       }
     } else if (evt.kind === 'conversation-start' && evt.conversation) {
       const c = evt.conversation;
@@ -1472,6 +1663,7 @@ class InstanceManager extends EventEmitter {
         }
         this._saveConversationsForInstance(inst);
       }
+      this._invalidateCheckpointCache(cp.folder || inst.config.projectDir);
       this._pushLog(inst, 'system', 'info', `Updated living context for ${cp.shortId || cp.id}: "${cp.title || 'Untitled'}"`);
       this._emitState(inst.config.id);
     } else if (evt.kind === 'plan-updated' && Array.isArray(evt.plan)) {
@@ -1479,15 +1671,17 @@ class InstanceManager extends EventEmitter {
       if (conv) {
         conv.plan = evt.plan;
         conv.updatedAt = now;
-        this._saveConversationsForInstance(inst);
+        this._saveConversationsForInstance(inst, { immediate: false });
       }
       this._emitState(inst.config.id);
     } else if (evt.kind === 'cmd-exit') {
+      this._flushCmdOutputEmit(inst.config.id, String(evt.id));
       const cmd = inst.commands.get(String(evt.id));
       if (cmd) {
         cmd.status = evt.status || 'exited';
         cmd.code = evt.code ?? null;
         cmd.endTime = now;
+        this._refreshFolderGitStatus(cmd.cwd || inst.config.projectDir, { force: true });
         this._emitState(inst.config.id);
       }
     }
@@ -1542,6 +1736,8 @@ class InstanceManager extends EventEmitter {
     inst.publicUrl = '';
     inst.tunnelActionUrl = '';
     inst.approvals = [];
+    this._clearCmdOutputBatchesForInstance(id);
+    this._saveConversationsForInstance(inst, { immediate: true });
     this._pushLog(inst, 'system', 'info', 'Instance stopped.');
     this._emitState(id);
     return this._serializeInstance(inst);
@@ -1651,7 +1847,7 @@ class InstanceManager extends EventEmitter {
     if (!inst) return false;
     await this.stopInstance(id, { persistStopped: false });
 
-    const allCheckpoints = this._collectCheckpointsForInstance(inst);
+    const allCheckpoints = this._collectCheckpointsForInstance(inst, { forceRefresh: true });
     const archivedConvIds = new Set();
     let archivedCount = 0;
     for (const conv of inst.conversations.values()) {
@@ -1815,6 +2011,8 @@ class InstanceManager extends EventEmitter {
     const resolved = path.resolve(String(folderPath));
     if (!inst.config.folders.some((f) => f.toLowerCase() === resolved.toLowerCase())) {
       inst.config.folders.push(resolved);
+      this._invalidateCheckpointCache(resolved);
+      this._refreshFolderGitStatus(resolved, { force: true });
       this._savePersistedInstances();
       this._pushLog(inst, 'system', 'info', `Added workspace folder: ${resolved}`);
       try {
@@ -1972,6 +2170,7 @@ class InstanceManager extends EventEmitter {
       const comp = this._getCompactorFor(folder);
       removed += comp.deleteConversationEntries(keys, folder);
     }
+    this._invalidateCheckpointCache(folders);
     return removed;
   }
 
@@ -2045,6 +2244,7 @@ class InstanceManager extends EventEmitter {
           latestCp = imported;
         }
       }
+      this._invalidateCheckpointCache(targetFolder);
     }
 
     if (Array.isArray(archived.stepSnapshots)) {
@@ -2101,6 +2301,7 @@ class InstanceManager extends EventEmitter {
     const comp = this._getCompactorFor(folderPath || inst.config.projectDir);
     const ok = comp.deleteCheckpoint(checkpointId, folderPath || inst.config.projectDir);
     if (ok) {
+      this._invalidateCheckpointCache(folderPath || inst.config.projectDir);
       for (const conv of inst.conversations.values()) {
         if (conv.latestCheckpointId === checkpointId) {
           conv.latestCheckpointId = '';
@@ -2476,10 +2677,14 @@ class InstanceManager extends EventEmitter {
       ? folderOrFolders.filter((f) => typeof f === 'string' && f.trim()).map((f) => path.resolve(f))
       : (folderOrFolders ? [path.resolve(String(folderOrFolders))] : []);
     const primary = list[0] || '';
+    const git = primary ? this._getCachedFolderGitStatus(primary) : { isRepo: false, branch: '', dirtyCount: 0 };
+    if (primary) {
+      this._refreshFolderGitStatus(primary, { force: true });
+    }
     return {
       folder: list.length > 1 ? 'all' : primary,
       folders: list,
-      git: primary ? getFolderGitStatus(primary) : { isRepo: false, branch: '', dirtyCount: 0 },
+      git,
       rules: discoverProjectRules(list),
       skills: discoverSkills(list, this.settings.extraSkillDirs || [])
     };
@@ -2662,6 +2867,20 @@ class InstanceManager extends EventEmitter {
     return deleted;
   }
 
+  getCommandOutput(id, cmdId) {
+    const inst = this.instances.get(id);
+    if (!inst) return null;
+    const cmd = inst.commands.get(String(cmdId));
+    if (!cmd) return null;
+    const full = typeof cmd.output === 'string' ? cmd.output : '';
+    return {
+      ...cmd,
+      output: full,
+      outputLength: full.length,
+      outputTruncated: false
+    };
+  }
+
   stopCommand(id, cmdId) {
     const inst = this.instances.get(id);
     if (!inst || !inst.serverProcess) return false;
@@ -2679,10 +2898,16 @@ class InstanceManager extends EventEmitter {
 
   async shutdown() {
     this.isShuttingDown = true;
+    this._clearCmdOutputBatchesForInstance(null);
+    this._flushAllConversationSaves();
+    const inflightGit = Array.from(this.gitStatusCache.values())
+      .map((entry) => entry && entry.inflight)
+      .filter(Boolean);
     const stops = Array.from(this.instances.keys()).map((id) =>
       this.stopInstance(id, { persistStopped: false })
     );
-    await Promise.allSettled(stops);
+    await Promise.allSettled([...stops, ...inflightGit]);
+    this._flushAllConversationSaves();
   }
 }
 

@@ -759,6 +759,22 @@
       return set;
     }
 
+    let renderRaf = null;
+    function scheduleRenderAll() {
+      if (renderRaf !== null) return;
+      renderRaf = window.requestAnimationFrame(() => {
+        renderRaf = null;
+        renderAll();
+      });
+    }
+
+    function renderActiveTab(inst) {
+      if (state.activeTab === 'overview') renderOverview(inst);
+      else if (state.activeTab === 'chats') renderChats(inst);
+      else if (state.activeTab === 'commands') renderCommands(inst);
+      else if (state.activeTab === 'logs') renderLogs(inst);
+    }
+
     function renderAll() {
       const sel = $('instanceSelect');
       if (!state.instances.length) {
@@ -775,10 +791,7 @@
 
       const inst = getSelectedInstance();
       renderApprovals();
-      renderOverview(inst);
-      renderChats(inst);
-      renderCommands(inst);
-      renderLogs(inst);
+      renderActiveTab(inst);
 
       $('navBadgeChats').textContent = String(inst && Array.isArray(inst.conversations) ? inst.conversations.length : 0);
       $('navBadgeCmds').textContent = String(inst && Array.isArray(inst.commands) ? inst.commands.length : 0);
@@ -1114,14 +1127,17 @@
         const running = c.status === 'running';
         const pillCls = running ? 'connecting' : c.status === 'failed' ? 'error' : 'online';
         return `
-          <div class="cmd-item">
+          <div class="cmd-item" data-cmd-card="${esc(c.id)}">
             <div class="card-head">
               <span class="status-pill ${pillCls}"><span class="dot"></span><span>${esc(c.status || 'done')}</span></span>
-              <span class="muted">${esc(fmtTime(c.startedAt))}</span>
+              <span class="muted">${esc(fmtTime(c.startTime || c.startedAt))}</span>
             </div>
             <div class="mono" style="font-size:13px; word-break:break-word;">${esc(c.command || '')}</div>
-            ${c.output ? `<pre class="cmd-pre mono">${esc(String(c.output).slice(-2500))}</pre>` : ''}
-            ${running ? `<button class="btn btn-danger btn-sm act-stop-cmd" data-id="${esc(c.id)}">Stop Command</button>` : ''}
+            <pre class="cmd-pre mono ${c.output ? '' : 'hidden'}" data-cmd-pre="${esc(c.id)}">${esc(String(c.output || '').slice(-2500))}</pre>
+            <div class="flex-row" style="justify-content:space-between;">
+              ${c.outputTruncated ? `<button class="btn btn-secondary btn-sm act-load-cmd" data-id="${esc(c.id)}">Load Full Log</button>` : '<span></span>'}
+              ${running ? `<button class="btn btn-danger btn-sm act-stop-cmd" data-id="${esc(c.id)}">Stop Command</button>` : ''}
+            </div>
           </div>
         `;
       }).join('');
@@ -1130,6 +1146,26 @@
         b.onclick = async () => {
           await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/${encodeURIComponent(b.dataset.id)}/stop`, { method: 'POST', body: '{}' });
           showToast('Stop signal sent');
+        };
+      });
+      sec.querySelectorAll('.act-load-cmd').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/${encodeURIComponent(b.dataset.id)}/output`);
+            if (res && res.command) {
+              const target = cmds.find((x) => x.id === b.dataset.id);
+              if (target) {
+                target.output = res.command.output || '';
+                target.outputTruncated = false;
+              }
+              const pre = sec.querySelector(`[data-cmd-pre="${CSS.escape(b.dataset.id)}"]`);
+              if (pre) {
+                pre.textContent = res.command.output || '';
+                pre.classList.remove('hidden');
+              }
+              b.remove();
+            }
+          } catch (err) { showToast(err.message || 'Could not load log'); }
         };
       });
     }
@@ -1181,7 +1217,26 @@
           const idx = state.instances.findIndex((i) => i.id === updated.id);
           if (idx === -1) state.instances.push(updated);
           else state.instances[idx] = updated;
-          renderAll();
+          scheduleRenderAll();
+        } catch (err) {}
+      });
+      es.addEventListener('instance-cmd-output', (e) => {
+        try {
+          const { instanceId, cmdId, chunk } = JSON.parse(e.data);
+          if (!chunk) return;
+          const inst = state.instances.find((i) => i.id === instanceId);
+          const cmd = inst && Array.isArray(inst.commands) ? inst.commands.find((c) => c.id === cmdId) : null;
+          if (cmd) {
+            cmd.output = ((cmd.output || '') + String(chunk)).slice(-60000);
+          }
+          if (state.activeTab === 'commands' && instanceId === state.selectedId) {
+            const pre = document.querySelector(`[data-cmd-pre="${CSS.escape(String(cmdId))}"]`);
+            if (pre) {
+              pre.classList.remove('hidden');
+              pre.textContent = String((cmd && cmd.output) || chunk).slice(-2500);
+              pre.scrollTop = pre.scrollHeight;
+            }
+          }
         } catch (err) {}
       });
       es.addEventListener('instance-log', (e) => {
@@ -1192,8 +1247,23 @@
           inst.logs = Array.isArray(inst.logs) ? inst.logs : [];
           inst.logs.push(entry);
           if (inst.logs.length > 500) inst.logs.shift();
-          if (state.activeTab === 'logs' && inst.id === state.selectedId) renderLogs(inst);
-          $('navBadgeLogs').textContent = String(inst.logs.length);
+          if (inst.id === state.selectedId) {
+            $('navBadgeLogs').textContent = String(inst.logs.length);
+            if (state.activeTab === 'logs' && (state.logFilter === 'all' || entry.source === state.logFilter)) {
+              const list = $('tab-logs')?.querySelector('.log-list');
+              if (list) {
+                const empty = list.querySelector('.empty-box');
+                if (empty) empty.remove();
+                const row = document.createElement('div');
+                row.className = `log-row ${entry.level || ''}`;
+                row.innerHTML = `<div class="muted mono" style="font-size:10.5px;">[${esc(fmtTime(entry.ts))}] ${esc(String(entry.source || 'sys').toUpperCase())}</div><div class="mono" style="margin-top:2px;">${esc(entry.message || '')}</div>`;
+                list.prepend(row);
+                while (list.childElementCount > 80) list.lastElementChild.remove();
+              } else {
+                renderLogs(inst);
+              }
+            }
+          }
         } catch (err) {}
       });
       es.addEventListener('instance-deleted', (e) => {
@@ -1280,6 +1350,7 @@
         state.activeTab = btn.dataset.tab;
         document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${state.activeTab}`));
+        renderActiveTab(getSelectedInstance());
       };
     });
 

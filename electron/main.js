@@ -404,6 +404,10 @@ function registerIpcHandlers() {
     return instanceManager.stopCommand(id, cmdId);
   });
 
+  ipcMain.handle('bridge:get-command-output', (_event, { id, cmdId }) => {
+    return instanceManager.getCommandOutput(id, cmdId);
+  });
+
   ipcMain.handle('bridge:get-settings', () => {
     return {
       ...instanceManager.getSettings(),
@@ -453,6 +457,7 @@ app.whenReady().then(async () => {
 
   instanceManager.on('instance-updated', (data) => sendToRenderer('bridge:instance-updated', data));
   instanceManager.on('instance-log', (data) => sendToRenderer('bridge:instance-log', data));
+  instanceManager.on('instance-cmd-output', (data) => sendToRenderer('bridge:instance-cmd-output', data));
   instanceManager.on('instance-deleted', (id) => sendToRenderer('bridge:instance-deleted', id));
   instanceManager.on('archive-updated', (items) => sendToRenderer('bridge:archive-updated', items));
   instanceManager.on('link-regenerated', (info) => sendToRenderer('bridge:link-regenerated', info));

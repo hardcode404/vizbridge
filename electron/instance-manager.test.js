@@ -187,3 +187,74 @@ test('InstanceManager supports multiple folders, persistent conversations, auto-
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('InstanceManager performance optimizations: batched cmd-output, trimmed inline payloads, async git cache, and debounced saves', async () => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-perf-proj-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-perf-home-'));
+  const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
+
+  try {
+    const inst = await manager.addInstance({ projectDir: projDir, name: 'PerfCheck', autoStart: false });
+    const rt = manager.instances.get(inst.id);
+
+    // 1. Batched cmd-output must NOT trigger instance-updated storms
+    let stateUpdates = 0;
+    const cmdEvents = [];
+    manager.on('instance-updated', () => { stateUpdates++; });
+    manager.on('instance-cmd-output', (evt) => { cmdEvents.push(evt); });
+
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-perf-1', command: 'npm test', cwd: projDir });
+    const afterStartUpdates = stateUpdates;
+    assert.equal(afterStartUpdates, 1);
+
+    // Stream 30 chunks totaling >5 KB rapidly
+    for (let i = 0; i < 30; i++) {
+      manager._handleActivityEvent(rt, {
+        kind: 'cmd-output',
+        id: 'cmd-perf-1',
+        chunk: `line-${String(i).padStart(2, '0')}: ${'x'.repeat(200)}\n`
+      });
+    }
+    assert.equal(stateUpdates, afterStartUpdates, 'cmd-output chunks must never trigger full instance-updated broadcasts');
+
+    // Wait for 80ms batch flush
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(cmdEvents.length, 1, 'rapid cmd-output chunks should coalesce into a single batched IPC event');
+    assert.ok(cmdEvents[0].chunk.includes('line-00:') && cmdEvents[0].chunk.includes('line-29:'));
+
+    // 2. Inline serialized command output is trimmed to 2000 chars while getCommandOutput returns full buffer
+    const serialized = manager.getInstance(inst.id);
+    const cmdSummary = serialized.commands.find((c) => c.id === 'cmd-perf-1');
+    assert.ok(cmdSummary, 'command should be present in serialized instance');
+    assert.equal(cmdSummary.outputTruncated, true);
+    assert.ok(cmdSummary.output.length <= 2000);
+    assert.ok(cmdSummary.outputLength > 5000);
+
+    const fullCmd = manager.getCommandOutput(inst.id, 'cmd-perf-1');
+    assert.equal(fullCmd.outputTruncated, false);
+    assert.equal(fullCmd.output.length, cmdSummary.outputLength);
+
+    // 3. _serializeInstance() uses cached/async git & cached checkpoints without blocking main thread
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i++) {
+      manager._serializeInstance(rt);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 250, `20 serializations should stay fast (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+
+    // 4. Debounced conversation save flushes cleanly on shutdown()
+    const conv = manager.createConversation(inst.id, { title: 'Debounce Chat', folder: projDir });
+    conv.plan = [{ id: 1, task: 'Verify flush', completed: true }];
+    manager._saveConversationsForInstance(rt, { immediate: false });
+    assert.ok(manager.convSaveTimers.has(inst.id), 'debounced save timer should be scheduled');
+    await manager.shutdown();
+    assert.equal(manager.convSaveTimers.size, 0, 'shutdown() must flush all pending debounced saves');
+
+    const reloaded = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const reloadedConv = reloaded.getInstance(inst.id).conversations.find((c) => c.id === conv.id);
+    assert.ok(reloadedConv && reloadedConv.plan && reloadedConv.plan.length === 1);
+  } finally {
+    fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

@@ -230,6 +230,9 @@ function createLanControlServer({
   function onInstanceLog(data) {
     broadcastSse('instance-log', data);
   }
+  function onCommandOutput(data) {
+    broadcastSse('instance-cmd-output', data);
+  }
   function onInstanceDeleted(id) {
     broadcastSse('instance-deleted', { id });
   }
@@ -237,6 +240,7 @@ function createLanControlServer({
   if (instanceManager && typeof instanceManager.on === 'function') {
     instanceManager.on('instance-updated', onInstanceUpdated);
     instanceManager.on('instance-log', onInstanceLog);
+    instanceManager.on('instance-cmd-output', onCommandOutput);
     instanceManager.on('instance-deleted', onInstanceDeleted);
   }
 
@@ -557,6 +561,20 @@ function createLanControlServer({
           return;
         }
 
+        const cmdOutMatch = rest.match(/^\/commands\/([^/]+)\/output$/);
+        if (method === 'GET' && cmdOutMatch) {
+          const cmdId = decodeURIComponent(cmdOutMatch[1]);
+          const detail = typeof instanceManager.getCommandOutput === 'function'
+            ? instanceManager.getCommandOutput(instId, cmdId)
+            : null;
+          if (!detail) {
+            sendJson(res, 404, { error: 'Command not found' });
+            return;
+          }
+          sendJson(res, 200, { ok: true, command: detail });
+          return;
+        }
+
         const convMatch = rest.match(/^\/conversations\/([^/]+)\/(pin|reset-context|rollback|context)$/);
         if (convMatch) {
           const convId = decodeURIComponent(convMatch[1]);
@@ -689,6 +707,7 @@ function createLanControlServer({
     if (instanceManager && typeof instanceManager.removeListener === 'function') {
       instanceManager.removeListener('instance-updated', onInstanceUpdated);
       instanceManager.removeListener('instance-log', onInstanceLog);
+      instanceManager.removeListener('instance-cmd-output', onCommandOutput);
       instanceManager.removeListener('instance-deleted', onInstanceDeleted);
     }
     await stop();
