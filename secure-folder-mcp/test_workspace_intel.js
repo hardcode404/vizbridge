@@ -520,6 +520,30 @@ test('multiple pinned conversations, simultaneous multi-folder access, HTTP PNG 
       });
       assert.match(JSON.parse(readByAutoLookup.text).result.content[0].text, /hello from B/);
 
+      // Verify execute_command with explicit cwd=folderBName runs directly in dirB without switching rootDir
+      const execInB = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'execute_command', arguments: { command: 'node -e "console.log(process.cwd())"', cwd: folderBName } } })
+      });
+      const execInBText = JSON.parse(execInB.text).result.content[0].text;
+      assert.ok(execInBText.toLowerCase().includes(folderBName.toLowerCase()), 'execute_command(cwd) must run inside folder B');
+
+      // Verify search_files in dirB formats paths cleanly without "../" traversal
+      const searchInB = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'search_files', arguments: { path: folderBName, query: 'hello from B' } } })
+      });
+      const searchInBText = JSON.parse(searchInB.text).result.content[0].text;
+      assert.match(searchInBText, new RegExp(`${folderBName}/b_only\\.txt:1:`));
+      assert.doesNotMatch(searchInBText, /\.\.\//);
+
+      // Verify unauthenticated GET / does not leak service name
+      const stealthRoot = await httpReq(port, '/', { headers: { Accept: 'text/html' } });
+      assert.equal(stealthRoot.status, 401);
+      assert.doesNotMatch(stealthRoot.text, /VizBridge|Bridge MCP/i);
+
       // Verify live auth token rotation invalidates old token and immediately accepts new token
       child.send({ type: 'update-auth-token', authToken: rotated.authToken });
       await new Promise((r) => setTimeout(r, 150));

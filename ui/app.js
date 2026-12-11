@@ -608,6 +608,9 @@ function renderHeaderAndConnection(inst) {
   }
   el('approvalModeSelect').value = inst.approvalMode;
   el('tunnelProviderSelect').value = isTailscale ? 'tailscale' : 'cloudflare';
+  if (el('btnRotateTailscaleHost')) {
+    el('btnRotateTailscaleHost').classList.toggle('hidden', !isTailscale);
+  }
 
   renderWorkspaceChips(inst);
   renderAllowedCommands(inst);
@@ -2060,11 +2063,70 @@ async function openSettingsModal(initialTab = 'branding') {
   el('chkAllowExternalUrls').checked = Boolean(s.browserAllowExternalUrls);
   el('chkAutoResume').checked = s.autoResumeOnBoot !== false;
   el('chkNotifyRegen').checked = s.notifyLinkRegen !== false;
+  if (el('chkWeeklyRotationReminder')) el('chkWeeklyRotationReminder').checked = s.weeklyRotationReminder !== false;
+  if (el('chkLanEnabled')) el('chkLanEnabled').checked = Boolean(s.lanControlEnabled);
+  if (el('setLanPort')) el('setLanPort').value = s.lanControlPort || 3790;
+  if (el('setLanPassword')) el('setLanPassword').value = '';
+  if (el('setLanPasswordConfirm')) el('setLanPasswordConfirm').value = '';
   el('chkMinimizeToTray').checked = Boolean(s.minimizeToTray);
   el('chkApplyModeExisting').checked = false;
 
   switchSettingsTab(initialTab);
   el('settingsModal').classList.remove('hidden');
+  refreshLanStatusUI();
+}
+
+async function refreshLanStatusUI() {
+  if (typeof window.bridgeApi.getLanStatus !== 'function') return;
+  try {
+    const st = await window.bridgeApi.getLanStatus();
+    if (!st) return;
+    const pwdBadge = el('lanPwdStatusBadge');
+    if (pwdBadge) {
+      pwdBadge.textContent = st.hasPassword ? 'Password Set' : 'Not Set';
+      pwdBadge.className = `status-cluster ${st.hasPassword ? 'online' : 'connecting'}`;
+    }
+    const line = el('lanStatusLine');
+    if (line) {
+      if (st.error) {
+        line.innerHTML = `<span style="color:var(--red)">Error: ${escapeHtml(st.error)}</span>`;
+      } else if (st.running) {
+        line.innerHTML = `<span style="color:var(--green)">Running on port :${st.port}</span> · ${st.activeSessions} active device session${st.activeSessions === 1 ? '' : 's'} (30-day auto-login)`;
+      } else if (st.enabled && !st.hasPassword) {
+        line.innerHTML = `<span style="color:var(--amber)">Set a password above to start LAN Control</span>`;
+      } else {
+        line.textContent = `Offline · ${st.activeSessions} saved session${st.activeSessions === 1 ? '' : 's'}`;
+      }
+    }
+    const revokeBtn = el('btnRevokeLanSessions');
+    if (revokeBtn) revokeBtn.disabled = !st.activeSessions;
+
+    const wrap = el('lanUrlsList');
+    if (wrap) {
+      const items = [
+        ...(st.urls || []).map((u) => ({ label: `Wi-Fi LAN (${u.interface})`, url: u.url })),
+        ...(st.tailscaleUrls || []).map((u) => ({ label: 'Tailscale Private (Encrypted)', url: u.url }))
+      ];
+      if (!items.length && st.localUrl) {
+        items.push({ label: 'Localhost', url: st.localUrl });
+      }
+      wrap.innerHTML = items.map((item) => `
+        <div class="ag-row" style="padding:7px 10px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2);">
+          <div style="min-width:0;">
+            <div class="muted" style="font-size:11px;">${escapeHtml(item.label)}</div>
+            <code class="mono" style="font-size:12px; color:var(--text);">${escapeHtml(item.url)}</code>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs btn-copy-lan-url" data-url="${escapeHtml(item.url)}">Copy URL</button>
+        </div>
+      `).join('');
+      wrap.querySelectorAll('.btn-copy-lan-url').forEach((b) => {
+        b.onclick = async () => {
+          await window.bridgeApi.copyText(b.dataset.url);
+          showToast(`Copied ${b.dataset.url}`);
+        };
+      });
+    }
+  } catch (e) {}
 }
 
 // ==========================================
@@ -2430,6 +2492,31 @@ el('btnResetBrandIcon').onclick = () => { state.pendingBrandIcon = ''; el('setBr
 document.querySelectorAll('.ctx-budget-preset').forEach((btn) => { btn.onclick = () => { el('setContextBudget').value = btn.dataset.val; }; });
 
 el('btnSaveSettings').onclick = async () => {
+  const lanEnabled = Boolean(el('chkLanEnabled')?.checked);
+  const newLanPwd = el('setLanPassword') ? el('setLanPassword').value : '';
+  const confirmLanPwd = el('setLanPasswordConfirm') ? el('setLanPasswordConfirm').value : '';
+  if (newLanPwd) {
+    if (newLanPwd.length < 4) {
+      showToast('LAN password must be at least 4 characters', 'error');
+      switchSettingsTab('lan');
+      return;
+    }
+    if (newLanPwd !== confirmLanPwd) {
+      showToast('LAN passwords do not match', 'error');
+      switchSettingsTab('lan');
+      return;
+    }
+    if (typeof window.bridgeApi.setLanPassword === 'function') {
+      const r = await window.bridgeApi.setLanPassword(newLanPwd);
+      if (r && r.settings) state.settings = { ...state.settings, ...r.settings };
+    }
+  }
+  if (lanEnabled && !state.settings.hasLanPassword && !newLanPwd) {
+    showToast('Please set a LAN Control password before enabling mobile access', 'error');
+    switchSettingsTab('lan');
+    return;
+  }
+
   const extraSkillDirs = el('setExtraSkillDirs').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   const patch = {
     brandTitle: el('setBrandTitle').value.trim() || 'VizBridge',
@@ -2457,6 +2544,9 @@ el('btnSaveSettings').onclick = async () => {
     browserAllowExternalUrls: el('chkAllowExternalUrls').checked,
     autoResumeOnBoot: el('chkAutoResume').checked,
     notifyLinkRegen: el('chkNotifyRegen').checked,
+    weeklyRotationReminder: el('chkWeeklyRotationReminder') ? el('chkWeeklyRotationReminder').checked : true,
+    lanControlEnabled: lanEnabled,
+    lanControlPort: Math.min(65000, Math.max(1024, Number(el('setLanPort')?.value) || 3790)),
     minimizeToTray: el('chkMinimizeToTray').checked
   };
   const applyExisting = el('chkApplyModeExisting').checked;
@@ -2468,6 +2558,36 @@ el('btnSaveSettings').onclick = async () => {
   if (inst) refreshIntelForCurrentFilter(inst);
   showToast('Settings saved & applied live');
 };
+
+if (el('btnSaveLanPassword')) {
+  el('btnSaveLanPassword').onclick = async () => {
+    const pwd = el('setLanPassword')?.value || '';
+    const conf = el('setLanPasswordConfirm')?.value || '';
+    if (pwd.length < 4) { showToast('Password must be at least 4 characters', 'error'); return; }
+    if (pwd !== conf) { showToast('Passwords do not match', 'error'); return; }
+    try {
+      const res = await window.bridgeApi.setLanPassword(pwd);
+      if (res && res.settings) state.settings = { ...state.settings, ...res.settings };
+      if (el('setLanPassword')) el('setLanPassword').value = '';
+      if (el('setLanPasswordConfirm')) el('setLanPasswordConfirm').value = '';
+      await refreshLanStatusUI();
+      showToast('LAN password updated');
+    } catch (err) {
+      showToast(err.message || 'Failed to set password', 'error');
+    }
+  };
+}
+if (el('btnRefreshLanStatus')) {
+  el('btnRefreshLanStatus').onclick = () => refreshLanStatusUI();
+}
+if (el('btnRevokeLanSessions')) {
+  el('btnRevokeLanSessions').onclick = async () => {
+    if (typeof window.bridgeApi.revokeLanSessions !== 'function') return;
+    const res = await window.bridgeApi.revokeLanSessions();
+    await refreshLanStatusUI();
+    showToast(`Signed out ${res && res.revoked ? res.revoked : 0} device session(s)`, 'info');
+  };
+}
 
 el('btnToggleRun').onclick = async () => {
   const inst = getSelectedInstance();
@@ -2523,6 +2643,118 @@ el('btnClearTailscalePath').onclick = () => { el('setTailscalePath').value = '';
 el('btnCloseTsGuide').onclick = () => el('tailscaleGuideModal').classList.add('hidden');
 el('btnOpenTsDownload').onclick = () => window.bridgeApi.openExternal('https://tailscale.com/download');
 el('btnOpenTsDns').onclick = () => window.bridgeApi.openExternal('https://login.tailscale.com/admin/dns');
+
+function openRotateTailscaleConfirm() {
+  openHistoryConfirmModal({
+    mode: 'rotate-ts-host',
+    title: 'Rotate Tailscale Hostname?',
+    msg: 'Change this PC\'s Tailscale MagicDNS hostname to a new random generic name (e.g. vb-xxxxxx.tail….ts.net)? All Tailscale Funnel instances on this PC will re-sync to the new URL and AI chat connectors will need the updated MCP Endpoint URL.'
+  });
+}
+if (el('btnRotateTailscaleHost')) el('btnRotateTailscaleHost').onclick = openRotateTailscaleConfirm;
+if (el('btnGuideRotateTsHost')) el('btnGuideRotateTsHost').onclick = openRotateTailscaleConfirm;
+
+// Weekly Security Rotation Reminder Popup
+let activeRotationReminder = null;
+
+async function checkRotationReminder() {
+  if (typeof window.bridgeApi.getRotationReminder !== 'function') return;
+  try {
+    const info = await window.bridgeApi.getRotationReminder();
+    if (!info || !info.due) return;
+    activeRotationReminder = info;
+    const dueList = el('rotationDueList');
+    if (dueList) {
+      if (Array.isArray(info.dueInstances) && info.dueInstances.length) {
+        dueList.innerHTML = info.dueInstances.map((d) => `
+          <div class="ag-row" style="padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);">
+            <strong style="font-size:12.5px;">${escapeHtml(d.name)}</strong>
+            <span class="muted mono" style="font-size:11px;">Token age: ${d.ageDays}d</span>
+          </div>
+        `).join('');
+      } else {
+        dueList.innerHTML = '';
+      }
+    }
+    const tsRow = el('rotateTailscaleRow');
+    const tsSub = el('rotateTailscaleSub');
+    const chkTokens = el('chkRotateTokensNow');
+    const chkTs = el('chkRotateTailscaleNow');
+    if (chkTokens) chkTokens.checked = (info.dueInstances && info.dueInstances.length > 0) || !info.hasTailscale;
+    if (tsRow) tsRow.classList.toggle('hidden', !info.hasTailscale);
+    if (chkTs) chkTs.checked = false;
+    if (tsSub && info.hasTailscale) {
+      const curDom = info.tailscaleDnsName ? `Current: ${info.tailscaleDnsName} (${info.tailscaleDomainAgeDays}d old). ` : '';
+      tsSub.innerHTML = `${escapeHtml(curDom)}Changes this machine's prefix to a fresh random <code>vb-xxxxxx</code> name (the <code>.tail….ts.net</code> suffix stays fixed unless changed in Tailscale Admin).`;
+    }
+    el('rotationReminderModal')?.classList.remove('hidden');
+  } catch (e) {}
+}
+
+if (el('btnSnoozeRotationReminder')) {
+  el('btnSnoozeRotationReminder').onclick = async () => {
+    el('rotationReminderModal').classList.add('hidden');
+    if (typeof window.bridgeApi.snoozeRotationReminder === 'function') {
+      await window.bridgeApi.snoozeRotationReminder(false);
+    }
+    showToast('Reminder snoozed for 7 days', 'info');
+  };
+}
+if (el('btnDisableRotationReminder')) {
+  el('btnDisableRotationReminder').onclick = async () => {
+    el('rotationReminderModal').classList.add('hidden');
+    if (typeof window.bridgeApi.snoozeRotationReminder === 'function') {
+      const updated = await window.bridgeApi.snoozeRotationReminder(true);
+      if (updated) state.settings = { ...state.settings, ...updated };
+    }
+    showToast('Weekly rotation reminder disabled (re-enable anytime in Settings)', 'info');
+  };
+}
+if (el('btnDoRotationNow')) {
+  el('btnDoRotationNow').onclick = async () => {
+    const rotateTokens = Boolean(el('chkRotateTokensNow')?.checked);
+    const rotateTailscale = Boolean(el('chkRotateTailscaleNow')?.checked && !el('rotateTailscaleRow')?.classList.contains('hidden'));
+    if (!rotateTokens && !rotateTailscale) {
+      showToast('Select at least one item to rotate, or click Remind in 7 Days', 'info');
+      return;
+    }
+    const btn = el('btnDoRotationNow');
+    btn.disabled = true;
+    btn.textContent = 'Rotating…';
+    try {
+      const dueIds = activeRotationReminder && Array.isArray(activeRotationReminder.dueInstances) && activeRotationReminder.dueInstances.length
+        ? activeRotationReminder.dueInstances.map((d) => d.id)
+        : [];
+      const res = await window.bridgeApi.performRotation({
+        instanceIds: dueIds,
+        rotateTokens,
+        rotateTailscale
+      });
+      el('rotationReminderModal').classList.add('hidden');
+      if (res && Array.isArray(res.instances)) {
+        state.instances = res.instances;
+        renderAll();
+      }
+      const selected = getSelectedInstance();
+      if (selected && selected.mcpUrl) {
+        await window.bridgeApi.copyText(selected.mcpUrl);
+      }
+      if (res && res.tailscale && !res.tailscale.ok) {
+        showToast(`Tokens rotated, but Tailscale hostname failed: ${res.tailscale.error}`, 'error');
+      } else {
+        const parts = [];
+        if (rotateTokens) parts.push(`${(res && res.rotatedTokens && res.rotatedTokens.length) || 1} token(s)`);
+        if (rotateTailscale && res && res.tailscale && res.tailscale.dnsName) parts.push(`Tailscale → ${res.tailscale.dnsName}`);
+        showToast(`Rotated ${parts.join(' & ')} — updated MCP URL copied!`);
+      }
+    } catch (err) {
+      showToast(`Rotation failed: ${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Rotate Selected Now';
+    }
+  };
+}
 
 el('btnCmdLogClose').onclick = () => { state.activeCmdLog = null; el('cmdLogModal').classList.add('hidden'); };
 el('btnCmdLogCopy').onclick = async () => {
@@ -2609,6 +2841,17 @@ el('btnDoHistoryConfirm').onclick = async () => {
       showToast('Auth token regenerated & new MCP URL copied');
     } else {
       showToast('Auth token regenerated');
+    }
+  } else if (act.mode === 'rotate-ts-host') {
+    showToast('Rotating Tailscale hostname…', 'info');
+    const res = await window.bridgeApi.rotateTailscaleHostname('');
+    if (res && res.ok) {
+      const sel = getSelectedInstance();
+      if (sel && sel.mcpUrl) await window.bridgeApi.copyText(sel.mcpUrl);
+      showToast(`Tailscale hostname rotated to ${res.dnsName || res.hostname} — MCP URL copied`);
+      if (!el('tailscaleGuideModal').classList.contains('hidden')) refreshTailscaleStatusUI();
+    } else {
+      showToast(`Tailscale rotation failed: ${(res && res.error) || 'Unknown error'}`, 'error');
     }
   }
 };
@@ -2760,7 +3003,7 @@ document.addEventListener('keydown', (e) => {
     toggleRightSidebar();
   } else if (e.key === 'Escape') {
     closeAllDropdowns();
-    ['instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal'].forEach((id) => {
+    ['instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal'].forEach((id) => {
       el(id)?.classList.add('hidden');
     });
   }
@@ -2848,4 +3091,6 @@ if (window.matchMedia) {
   }
   initSidebarResizers();
   renderAll();
+  setTimeout(() => checkRotationReminder(), 1200);
+  setInterval(() => checkRotationReminder(), 6 * 60 * 60 * 1000);
 })();

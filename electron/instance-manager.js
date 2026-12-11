@@ -13,9 +13,12 @@ const { createTunnelManager } = require('../tunnel-manager');
 const {
   TAILSCALE_HTTPS_PORTS,
   findTailscaleBinary,
+  buildTailscalePublicUrl,
+  rotateTailscaleHostname,
   getTailscaleStatus,
   createTailscaleTunnelManager
 } = require('../tailscale-tunnel');
+const { hashPassword } = require('./lan-server');
 const { sanitizeExternalMcps, testExternalMcpConfig } = require('../secure-folder-mcp/mcp-hub');
 const { createContextCompactor, generateConversationId } = require('../secure-folder-mcp/context-compactor');
 const { getVizBridgeHomeDir } = require('../secure-folder-mcp/home-dir');
@@ -56,6 +59,13 @@ const DEFAULT_SETTINGS = {
   autoCheckpointSec: 60,
   maxLogLines: 500,
   notifyLinkRegen: true,
+  weeklyRotationReminder: true,
+  rotationReminderDays: 7,
+  lastRotationReminderAt: 0,
+  tailscaleDomainRotatedAt: 0,
+  lanControlEnabled: false,
+  lanControlPort: 3790,
+  lanControlPasswordHash: '',
   minimizeToTray: false,
   enableBrowserTool: true,
   browserAllowExternalUrls: false,
@@ -218,6 +228,15 @@ class InstanceManager extends EventEmitter {
       autoCheckpointSec: Math.min(300, Math.max(0, Number.isFinite(Number(raw.autoCheckpointSec)) ? Number(raw.autoCheckpointSec) : DEFAULT_SETTINGS.autoCheckpointSec)),
       maxLogLines: Math.min(5000, Math.max(50, Number(raw.maxLogLines) || DEFAULT_SETTINGS.maxLogLines)),
       notifyLinkRegen: raw.notifyLinkRegen !== false,
+      weeklyRotationReminder: raw.weeklyRotationReminder !== false,
+      rotationReminderDays: Math.min(90, Math.max(1, Number(raw.rotationReminderDays) || DEFAULT_SETTINGS.rotationReminderDays)),
+      lastRotationReminderAt: Math.max(0, Number(raw.lastRotationReminderAt) || 0),
+      tailscaleDomainRotatedAt: Math.max(0, Number(raw.tailscaleDomainRotatedAt) || 0),
+      lanControlEnabled: Boolean(raw.lanControlEnabled),
+      lanControlPort: Math.min(65000, Math.max(1024, Number(raw.lanControlPort) || DEFAULT_SETTINGS.lanControlPort)),
+      lanControlPasswordHash: typeof raw.lanControlPasswordHash === 'string' && raw.lanControlPasswordHash.startsWith('scrypt:')
+        ? raw.lanControlPasswordHash
+        : '',
       minimizeToTray: Boolean(raw.minimizeToTray),
       enableBrowserTool: raw.enableBrowserTool !== false,
       browserAllowExternalUrls: Boolean(raw.browserAllowExternalUrls),
@@ -233,7 +252,28 @@ class InstanceManager extends EventEmitter {
   }
 
   getSettings() {
-    return { ...this.settings };
+    const { lanControlPasswordHash, ...publicSettings } = this.settings;
+    return {
+      ...publicSettings,
+      hasLanPassword: Boolean(lanControlPasswordHash)
+    };
+  }
+
+  getLanPasswordHash() {
+    return this.settings.lanControlPasswordHash || '';
+  }
+
+  setLanPassword(password) {
+    const hashed = hashPassword(password);
+    this.settings = this._sanitizeSettings({
+      ...this.settings,
+      lanControlPasswordHash: hashed
+    });
+    try {
+      this._ensureDirs();
+      fs.writeFileSync(this.settingsFilePath, JSON.stringify(this.settings, null, 2), 'utf8');
+    } catch (e) {}
+    return this.getSettings();
   }
 
   async testExternalMcp(config) {
@@ -241,7 +281,12 @@ class InstanceManager extends EventEmitter {
   }
 
   updateSettings(patch = {}, { applyModeToExisting = false } = {}) {
-    this.settings = this._sanitizeSettings({ ...this.settings, ...patch });
+    const cleanPatch = { ...(patch || {}) };
+    delete cleanPatch.hasLanPassword;
+    if (cleanPatch.lanControlPasswordHash === undefined) {
+      cleanPatch.lanControlPasswordHash = this.settings.lanControlPasswordHash;
+    }
+    this.settings = this._sanitizeSettings({ ...this.settings, ...cleanPatch });
     try {
       this._ensureDirs();
       fs.writeFileSync(this.settingsFilePath, JSON.stringify(this.settings, null, 2), 'utf8');
@@ -592,6 +637,7 @@ class InstanceManager extends EventEmitter {
       folders,
       port: Number(cfg.port) || this.settings.basePort,
       authToken: String(cfg.authToken || generateAuthToken()),
+      tokenRotatedAt: Number(cfg.tokenRotatedAt) || Number(cfg.createdAt) || Date.now(),
       approvalMode: ['default', 'auto', 'review', 'turbo'].includes(cfg.approvalMode) ? cfg.approvalMode : 'default',
       tunnelProvider: cfg.tunnelProvider === 'tailscale' ? 'tailscale' : 'cloudflare',
       tailscaleHttpsPort: TAILSCALE_HTTPS_PORTS.includes(Number(cfg.tailscaleHttpsPort)) ? Number(cfg.tailscaleHttpsPort) : 0,
@@ -699,6 +745,7 @@ class InstanceManager extends EventEmitter {
       folderGit,
       port: c.port,
       authToken: c.authToken,
+      tokenRotatedAt: c.tokenRotatedAt || c.createdAt || 0,
       approvalMode: c.approvalMode,
       tunnelProvider: c.tunnelProvider,
       tailscaleHttpsPort: c.tailscaleHttpsPort,
@@ -797,17 +844,19 @@ class InstanceManager extends EventEmitter {
       ? String(name).trim()
       : sanitizeInstanceName(resolvedDir, existingNames);
 
+    const now = Date.now();
     const inst = this._createRuntimeState({
       id: crypto.randomUUID(),
       name: instanceName,
       projectDir: resolvedDir,
       port,
       authToken: generateAuthToken(),
+      tokenRotatedAt: now,
       approvalMode: approvalMode || this.settings.defaultApprovalMode,
       tunnelProvider: this.settings.defaultTunnelProvider || 'cloudflare',
       tunnelMode: 'quick',
       autoStart: true,
-      createdAt: Date.now()
+      createdAt: now
     });
 
     this.instances.set(inst.config.id, inst);
@@ -2141,6 +2190,7 @@ class InstanceManager extends EventEmitter {
     if (!inst) throw new Error('Instance not found');
     const nextToken = generateAuthToken();
     inst.config.authToken = nextToken;
+    inst.config.tokenRotatedAt = Date.now();
     this._savePersistedInstances();
     try {
       inst.serverProcess?.send({ type: 'update-auth-token', authToken: nextToken });
@@ -2148,6 +2198,136 @@ class InstanceManager extends EventEmitter {
     this._pushLog(inst, 'system', 'warn', 'Regenerated MCP auth token (previous token invalidated immediately).');
     this._emitState(id);
     return this._serializeInstance(inst);
+  }
+
+  async getRotationReminderStatus() {
+    const enabled = this.settings.weeklyRotationReminder !== false;
+    const intervalDays = Math.max(1, Number(this.settings.rotationReminderDays) || 7);
+    const intervalMs = intervalDays * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const lastPrompt = Number(this.settings.lastRotationReminderAt) || 0;
+
+    const allInstances = Array.from(this.instances.values());
+    const dueInstances = [];
+    let hasTailscale = false;
+    let earliestTsCreated = 0;
+
+    for (const inst of allInstances) {
+      const rotatedAt = Number(inst.config.tokenRotatedAt) || Number(inst.config.createdAt) || now;
+      const ageMs = Math.max(0, now - rotatedAt);
+      const ageDays = Math.floor(ageMs / (24 * 60 * 60 * 1000));
+      if (inst.config.tunnelProvider === 'tailscale') {
+        hasTailscale = true;
+        const created = Number(inst.config.createdAt) || now;
+        if (!earliestTsCreated || created < earliestTsCreated) earliestTsCreated = created;
+      }
+      if (ageMs >= intervalMs) {
+        dueInstances.push({
+          id: inst.config.id,
+          name: inst.config.name,
+          ageDays,
+          tokenRotatedAt: rotatedAt,
+          tunnelProvider: inst.config.tunnelProvider
+        });
+      }
+    }
+
+    const tsBaseline = Number(this.settings.tailscaleDomainRotatedAt) || earliestTsCreated || now;
+    const tailscaleDomainAgeDays = hasTailscale ? Math.floor(Math.max(0, now - tsBaseline) / (24 * 60 * 60 * 1000)) : 0;
+    let tailscaleDnsName = '';
+    if (hasTailscale) {
+      try {
+        const st = await this.getTailscaleStatus();
+        if (st && st.dnsName) tailscaleDnsName = st.dnsName;
+      } catch (e) {}
+    }
+
+    const snoozed = lastPrompt > 0 && (now - lastPrompt) < intervalMs;
+    const due = enabled && !snoozed && allInstances.length > 0 && (
+      dueInstances.length > 0 || (hasTailscale && tailscaleDomainAgeDays >= intervalDays)
+    );
+
+    return {
+      due,
+      enabled,
+      intervalDays,
+      dueInstances,
+      totalInstances: allInstances.length,
+      hasTailscale,
+      tailscaleDomainAgeDays,
+      tailscaleDnsName
+    };
+  }
+
+  snoozeRotationReminder(disable = false) {
+    const patch = { lastRotationReminderAt: Date.now() };
+    if (disable === true) patch.weeklyRotationReminder = false;
+    return this.updateSettings(patch);
+  }
+
+  async rotateTailscaleHostname(customHostname = '') {
+    const bin = findTailscaleBinary(this.settings.tailscalePath);
+    const res = await rotateTailscaleHostname(bin, customHostname);
+    if (!res.ok) return res;
+
+    this.updateSettings({ tailscaleDomainRotatedAt: Date.now() });
+    const updatedInstanceIds = [];
+
+    for (const inst of this.instances.values()) {
+      if (inst.config.tunnelProvider !== 'tailscale') continue;
+      updatedInstanceIds.push(inst.config.id);
+      const httpsPort = inst.config.tailscaleHttpsPort || 443;
+      const newPublicUrl = buildTailscalePublicUrl(res.dnsName, httpsPort);
+      if (newPublicUrl) {
+        inst.config.lastPublicUrl = newPublicUrl;
+        if (inst.publicUrl) inst.publicUrl = newPublicUrl;
+      }
+      this._pushLog(inst, 'tunnel', 'warn', `Tailscale hostname rotated to "${res.hostname}" (${res.dnsName}).`);
+      this._savePersistedInstances();
+      if (inst.serverStatus === 'online' || inst.tunnelStatus === 'online' || inst.tunnelStatus === 'connecting') {
+        try {
+          await this.restartTunnel(inst.config.id);
+        } catch (e) {
+          this._pushLog(inst, 'tunnel', 'error', `Failed to re-sync Funnel after hostname rotation: ${e.message}`);
+        }
+      }
+      this._emitState(inst.config.id);
+    }
+
+    return {
+      ok: true,
+      hostname: res.hostname,
+      previousDnsName: res.previousDnsName,
+      dnsName: res.dnsName,
+      updatedInstanceIds
+    };
+  }
+
+  async performScheduledRotation({ instanceIds = [], rotateTokens = true, rotateTailscale = false, customHostname = '' } = {}) {
+    const rotatedTokens = [];
+    if (rotateTokens) {
+      const targetIds = Array.isArray(instanceIds) && instanceIds.length
+        ? instanceIds
+        : Array.from(this.instances.keys());
+      for (const id of targetIds) {
+        if (!this.instances.has(id)) continue;
+        const updated = this.regenerateAuthToken(id);
+        rotatedTokens.push({ id: updated.id, name: updated.name, mcpUrl: updated.mcpUrl });
+      }
+    }
+
+    let tailscale = null;
+    if (rotateTailscale) {
+      tailscale = await this.rotateTailscaleHostname(customHostname);
+    }
+
+    this.updateSettings({ lastRotationReminderAt: Date.now() });
+    return {
+      ok: !tailscale || tailscale.ok,
+      rotatedTokens,
+      tailscale,
+      instances: this.listInstances()
+    };
   }
 
   removeAllowedCommand(id, prefix) {

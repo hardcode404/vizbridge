@@ -1162,12 +1162,35 @@ if (process.env.BRIDGE_FOLDERS) {
 const mcpSessionStorage = new AsyncLocalStorage();
 const conversations = new Map();
 const mcpSessionToConvId = new Map();
+const mcpSessionToFolder = new Map();
 let nextConvSeq = 1;
 let nextStepSeq = 1;
 
 function getCurrentMcpSessionId() {
   const store = mcpSessionStorage.getStore();
   return (store && store.sessionId) || 'default';
+}
+
+function getSessionRootDir() {
+  const sid = getCurrentMcpSessionId();
+  if (sid && sid !== 'default') {
+    const bound = mcpSessionToFolder.get(sid);
+    if (bound && approvedSandboxFolders.has(bound.toLowerCase())) {
+      return bound;
+    }
+  }
+  return rootDir;
+}
+
+function setSessionRootDir(realFolder, { updateGlobal = false } = {}) {
+  if (!realFolder) return;
+  const sid = getCurrentMcpSessionId();
+  if (sid && sid !== 'default') {
+    mcpSessionToFolder.set(sid, realFolder);
+    if (updateGlobal) rootDir = realFolder;
+  } else {
+    rootDir = realFolder;
+  }
 }
 
 function getCurrentPublicOrigin() {
@@ -1178,7 +1201,7 @@ function getCurrentPublicOrigin() {
 function getActiveFoldersList() {
   const out = [];
   const seen = new Set();
-  for (const f of [rootDir, ...configuredFolders]) {
+  for (const f of [getSessionRootDir(), rootDir, ...configuredFolders]) {
     if (!f || typeof f !== 'string') continue;
     const key = f.toLowerCase();
     if (seen.has(key)) continue;
@@ -1186,6 +1209,24 @@ function getActiveFoldersList() {
     out.push(f);
   }
   return out;
+}
+
+function resolveWorkingDir(requestedDir) {
+  const baseDefault = getSessionRootDir();
+  if (!requestedDir || typeof requestedDir !== 'string' || !requestedDir.trim()) {
+    return baseDefault;
+  }
+  const clean = requestedDir.trim();
+  const activeFolders = getActiveFoldersList();
+  // Match exact attached folder basename (e.g. "vizbridge", "caustic-garden")
+  const byName = activeFolders.find((f) => path.basename(f).toLowerCase() === clean.toLowerCase());
+  if (byName) return byName;
+
+  const resolved = validateAndResolve(clean);
+  if (!fs.statSync(resolved).isDirectory()) {
+    throw new Error(`Working directory "${requestedDir}" is not a directory.`);
+  }
+  return resolved;
 }
 
 function findOwningFolder(absPath) {
@@ -1525,6 +1566,7 @@ function validateAndResolve(requestedPath, allowNonExistent = false) {
     throw new Error('Security Violation: Null byte detected.');
   }
 
+  const sessionRoot = getSessionRootDir();
   const activeFolders = getActiveFoldersList();
   let resolved;
 
@@ -1532,7 +1574,7 @@ function validateAndResolve(requestedPath, allowNonExistent = false) {
     resolved = path.resolve(requestedPath);
   } else {
     const cleanRel = requestedPath.replace(/\\/g, '/').replace(/^\.\//, '');
-    const defaultCandidate = path.resolve(rootDir, requestedPath);
+    const defaultCandidate = path.resolve(sessionRoot, requestedPath);
 
     // 1. Check if the path explicitly starts with an attached folder's basename (e.g. "vizbridge/ui/app.js")
     let prefixMatch = null;
@@ -1553,7 +1595,7 @@ function validateAndResolve(requestedPath, allowNonExistent = false) {
     } else if (!allowNonExistent) {
       // 2. For reads/edits on existing files, search other simultaneously active folders
       const otherHits = activeFolders
-        .filter((f) => f.toLowerCase() !== rootDir.toLowerCase())
+        .filter((f) => f.toLowerCase() !== sessionRoot.toLowerCase())
         .map((f) => path.resolve(f, requestedPath))
         .filter((cand) => isInsideRoot(cand) && fs.existsSync(cand));
       if (otherHits.length === 1) {
@@ -1819,13 +1861,17 @@ const tools = [
   // --- 1. Subprocess Execution (dsh-tool-bash, dsh-tool-pwsh) ---
   {
     name: 'bash',
-    description: 'Bridge Bash: Runs a command in Bash/Shell inside the project directory.',
+    description: 'Bridge Bash: Runs a command in Bash/Shell inside the project directory (or a specified attached workspace folder via cwd).',
     inputSchema: {
       type: 'object',
       properties: {
         command: {
           type: 'string',
           description: 'The command to execute.'
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory (attached folder name like "vizbridge", relative path, or absolute path). Always pass this when multiple folders are attached.'
         },
         timeout_seconds: {
           type: 'number',
@@ -1837,13 +1883,17 @@ const tools = [
   },
   {
     name: 'pwsh',
-    description: 'Bridge PowerShell: Runs a PowerShell command inside the project directory.',
+    description: 'Bridge PowerShell: Runs a PowerShell command inside the project directory (or a specified attached workspace folder via cwd).',
     inputSchema: {
       type: 'object',
       properties: {
         command: {
           type: 'string',
           description: 'The PowerShell command to execute.'
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory (attached folder name like "vizbridge", relative path, or absolute path). Always pass this when multiple folders are attached.'
         },
         timeout_seconds: {
           type: 'number',
@@ -1855,13 +1905,17 @@ const tools = [
   },
   {
     name: 'execute_command',
-    description: 'Bridge Shell: Executes a terminal command (pytest, npm test, python script.py, etc.) strictly inside the project root directory. Captures exit code, stdout, and stderr for testing and verification.',
+    description: 'Bridge Shell: Executes a terminal command (pytest, npm test, python script.py, etc.) inside an attached project folder. Captures exit code, stdout, and stderr for testing and verification.',
     inputSchema: {
       type: 'object',
       properties: {
         command: {
           type: 'string',
           description: 'The shell command to execute inside the project directory.'
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory (attached folder name like "vizbridge", relative path, or absolute path). Always pass this when multiple folders are attached so parallel chats never interfere.'
         },
         timeout_seconds: {
           type: 'number',
@@ -1889,6 +1943,10 @@ const tools = [
           type: 'string',
           description: 'Command to run when action="start".'
         },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory when action="start" (attached folder name or path).'
+        },
         job_id: {
           type: 'number',
           description: 'Job ID for status, logs, or stop.'
@@ -1912,6 +1970,10 @@ const tools = [
           type: 'string',
           description: 'Command to run in background when action="start".'
         },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory when action="start" (attached folder name or path).'
+        },
         job_id: {
           type: 'number',
           description: 'Job ID for status, logs, or stop actions.'
@@ -1930,7 +1992,11 @@ const tools = [
       properties: {
         file_path: {
           type: 'string',
-          description: 'Optional file path relative to root to inspect diff for.'
+          description: 'Optional file path (relative, "<folderName>/<path>", or absolute) to inspect diff for.'
+        },
+        folder: {
+          type: 'string',
+          description: 'Optional attached folder name or path when multiple folders are active.'
         }
       }
     }
@@ -1940,7 +2006,12 @@ const tools = [
     description: 'Returns the current git status (modified, staged, and untracked files).',
     inputSchema: {
       type: 'object',
-      properties: {}
+      properties: {
+        folder: {
+          type: 'string',
+          description: 'Optional attached folder name or path when multiple folders are active.'
+        }
+      }
     }
   },
 
@@ -1950,7 +2021,12 @@ const tools = [
     description: 'Bridge Dependency Analyzer: Inspects project manifests (package.json, requirements.txt, pyproject.toml, Cargo.toml, go.mod, pom.xml) to identify the project tech stack, frameworks, and installed libraries.',
     inputSchema: {
       type: 'object',
-      properties: {}
+      properties: {
+        folder: {
+          type: 'string',
+          description: 'Optional attached folder name or path when multiple folders are active.'
+        }
+      }
     }
   },
 
@@ -2445,7 +2521,11 @@ const tools = [
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional relative file paths to syntax-check directly (e.g. ["src/app.js"]). If omitted, auto-detects workspace checks.'
+          description: 'Optional file paths (relative, "<folderName>/<path>", or absolute) to syntax-check directly. If omitted, auto-detects workspace checks.'
+        },
+        folder: {
+          type: 'string',
+          description: 'Optional attached folder name or path when multiple folders are active.'
         }
       }
     }
@@ -2672,7 +2752,9 @@ RULES:
    - Store and maintain durable facts (user preferences, constraints, architecture decisions, pitfalls, current state, key files, and exact next steps) in a concise ~150-350 word summary by calling "compact_context" proactively after completing a milestone, a batch of edits, when important decisions/preferences change, or whenever a context notice appears.
    - "compact_context" overwrites the conversation's living memory in place so nothing is lost if chat stalls mid-turn or moves to a new chat.
    - When you load a conversation via "resume_context", internalize its contents as your active memory and honor all recorded preferences and decisions automatically without making the user repeat themselves.
-9. Multi-Folder & Conversation Continuity: All attached workspace folders are active at the same time — you can read, search, edit, and write across any of them directly using absolute paths or "<folderName>/<relativePath>". Call "list_workspaces" to inspect all active folders, or "select_project_folder" only when you want to change the default shell working directory.
+9. Multi-Folder & Parallel Chat Continuity: All attached workspace folders are active simultaneously.
+   - When 2+ folders are attached, **NEVER call "select_project_folder" just to switch between already-attached folders**, because parallel chats may share this instance. Instead, ALWAYS target your project explicitly: prefix file paths with "<folderName>/<relativePath>" (or absolute paths) and pass cwd="<folderName>" (on execute_command, pwsh, bash, manage_background_job) or folder="<folderName>" (on git_status, git_diff, inspect_dependencies, check_diagnostics).
+   - Call "list_workspaces" to inspect all active folders. Only call "select_project_folder" when attaching a brand-new folder not yet in list_workspaces.
    - NEVER create duplicate conversations mid-chat. Only call "start_conversation" with "new_conversation: true" when starting a genuinely new chat topic or when the user explicitly asks for a new conversation.
    - When the user asks to resume context or continue the last conversation in a new chat, call "resume_context()" with NO arguments — it automatically opens and attaches to the latest conversation.
    - If the user provides a specific Conversation ID (e.g. "CONV-7F3A" or legacy "CTX-F47A"), pass it to "resume_context(conversation_id=...)" or "start_conversation(conversation_id=...)". Other conversations are private and cannot be listed.${(() => {
@@ -2715,6 +2797,7 @@ async function handleToolCall(name, args) {
 
       await enforceCommandPolicy(cmd, ctx, false);
 
+      const execCwd = resolveWorkingDir(args.cwd || args.folder);
       const timeoutMs = Math.min(Math.max(5, (args.timeout_seconds || 90)) * 1000, 180000);
       const checkpointMs = autoCheckpointSec > 0 ? autoCheckpointSec * 1000 : 0;
       const maxBuffer = 1024 * 1024 * 4;
@@ -2725,7 +2808,7 @@ async function handleToolCall(name, args) {
 
       return new Promise((resolve) => {
         const proc = spawn(cmd, {
-          cwd: rootDir,
+          cwd: execCwd,
           shell: shellOpt,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -2735,7 +2818,7 @@ async function handleToolCall(name, args) {
         const procEntry = {
           id: cmdId,
           command: cmd,
-          cwd: rootDir,
+          cwd: execCwd,
           background: false,
           pid: proc.pid || null,
           proc,
@@ -2754,7 +2837,7 @@ async function handleToolCall(name, args) {
           kind: 'cmd-start',
           id: cmdId,
           command: cmd,
-          cwd: rootDir,
+          cwd: execCwd,
           background: false,
           pid: proc.pid || null
         });
@@ -2779,7 +2862,7 @@ async function handleToolCall(name, args) {
           const combinedErr = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
           if (combinedErr && combinedErr.trim()) output += `STDERR:\n${combinedErr.trim()}\n`;
           if (!output) output = '(Command exited with no output)';
-          resolve(`[VizBridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${output.trim()}`);
+          resolve(`[VizBridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${execCwd}\n\n${output.trim()}`);
         };
 
         const checkpointTimer = (checkpointMs > 0 && timeoutMs > checkpointMs)
@@ -2902,10 +2985,11 @@ async function handleToolCall(name, args) {
         }
         pruneFinishedJobs();
 
+        const jobCwd = resolveWorkingDir(args.cwd || args.folder);
         const jobId = nextJobId++;
         const activityId = `job-${jobId}`;
         const proc = spawn(cmd, {
-          cwd: rootDir,
+          cwd: jobCwd,
           shell: true,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -2916,6 +3000,7 @@ async function handleToolCall(name, args) {
         const jobRecord = {
           id: jobId,
           command: cmd,
+          cwd: jobCwd,
           startTime: new Date().toISOString(),
           status: 'running',
           logs: []
@@ -2924,7 +3009,7 @@ async function handleToolCall(name, args) {
         const procEntry = {
           id: activityId,
           command: cmd,
-          cwd: rootDir,
+          cwd: jobCwd,
           background: true,
           pid: proc.pid || null,
           proc,
@@ -2944,7 +3029,7 @@ async function handleToolCall(name, args) {
           kind: 'cmd-start',
           id: activityId,
           command: cmd,
-          cwd: rootDir,
+          cwd: jobCwd,
           background: true,
           pid: proc.pid || null
         });
@@ -3009,33 +3094,37 @@ async function handleToolCall(name, args) {
 
     // --- 3. Git Tools ---
     case 'git_diff': {
+      let targetDir = resolveWorkingDir(args.folder || args.cwd);
       let cmd = 'git diff';
       if (args.file_path) {
         const resolved = validateAndResolve(args.file_path);
-        const rel = path.relative(rootDir, resolved);
+        const owner = findOwningFolder(resolved);
+        if (owner && !args.folder && !args.cwd) targetDir = owner;
+        const rel = path.relative(targetDir, resolved);
         cmd = `git diff -- "${rel}"`;
       }
       return new Promise((resolve) => {
-        exec(cmd, { cwd: rootDir, timeout: 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        exec(cmd, { cwd: targetDir, timeout: 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
           if (error && !stdout) {
-            resolve(`Git diff unavailable: ${stderr || error.message}`);
+            resolve(`Git diff unavailable (${targetDir}): ${stderr || error.message}`);
           } else {
             const out = stdout.trim();
             resolve(out.length > 200000
               ? out.slice(0, 200000) + `\n\n[Diff truncated: ${out.length} characters total. Pass file_path to see one file.]`
-              : (out || 'No uncommitted changes detected (clean working tree).'));
+              : (out || `No uncommitted changes detected in "${targetDir}" (clean working tree).`));
           }
         });
       });
     }
 
     case 'git_status': {
+      const targetDir = resolveWorkingDir(args.folder || args.cwd);
       return new Promise((resolve) => {
-        exec('git status --short --branch', { cwd: rootDir, timeout: 10000 }, (error, stdout, stderr) => {
+        exec('git status --short --branch', { cwd: targetDir, timeout: 10000, windowsHide: true }, (error, stdout, stderr) => {
           if (error && !stdout) {
-            resolve(`Git status unavailable (not a git repository): ${stderr || error.message}`);
+            resolve(`Git status unavailable (${targetDir}): ${stderr || error.message}`);
           } else {
-            resolve(stdout.trim() || 'Git working tree clean.');
+            resolve(stdout.trim() || `Git working tree clean (${targetDir}).`);
           }
         });
       });
@@ -3043,10 +3132,11 @@ async function handleToolCall(name, args) {
 
     // --- 4. Dependency Inspector ---
     case 'inspect_dependencies': {
-      const summary = { project_root: rootDir, detected_manifests: {} };
+      const targetDir = resolveWorkingDir(args.folder || args.cwd);
+      const summary = { project_root: targetDir, detected_manifests: {} };
 
       // Node.js
-      const pkgPath = path.join(rootDir, 'package.json');
+      const pkgPath = path.join(targetDir, 'package.json');
       if (fs.existsSync(pkgPath)) {
         try {
           const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
@@ -3061,7 +3151,7 @@ async function handleToolCall(name, args) {
       }
 
       // Python requirements
-      const reqPath = path.join(rootDir, 'requirements.txt');
+      const reqPath = path.join(targetDir, 'requirements.txt');
       if (fs.existsSync(reqPath)) {
         try {
           const reqs = fs.readFileSync(reqPath, 'utf-8').split(/\r?\n/).filter(l => l.trim() && !l.startsWith('#'));
@@ -3070,19 +3160,19 @@ async function handleToolCall(name, args) {
       }
 
       // Python pyproject
-      const pyproject = path.join(rootDir, 'pyproject.toml');
+      const pyproject = path.join(targetDir, 'pyproject.toml');
       if (fs.existsSync(pyproject)) {
         summary.detected_manifests['Python (pyproject.toml)'] = 'Present';
       }
 
       // Rust Cargo.toml
-      const cargo = path.join(rootDir, 'Cargo.toml');
+      const cargo = path.join(targetDir, 'Cargo.toml');
       if (fs.existsSync(cargo)) {
         summary.detected_manifests['Rust (Cargo.toml)'] = 'Present';
       }
 
       // Go go.mod
-      const gomod = path.join(rootDir, 'go.mod');
+      const gomod = path.join(targetDir, 'go.mod');
       if (fs.existsSync(gomod)) {
         summary.detected_manifests['Go (go.mod)'] = 'Present';
       }
@@ -3624,27 +3714,46 @@ async function handleToolCall(name, args) {
         await gate(ctx, 'folder-switch', 'Switch project folder', realTarget, 'lets the AI read, write and run commands in this folder');
       }
 
-      const previousRoot = rootDir;
-      rootDir = realTarget;
-      approvedSandboxFolders.add(rootDir.toLowerCase());
-      approvedSandboxFolders.add(previousRoot.toLowerCase()); // switching back needs no new approval
+      const previousRoot = getSessionRootDir();
+      const wasAlreadyApproved = approvedSandboxFolders.has(realTarget.toLowerCase());
+      approvedSandboxFolders.add(realTarget.toLowerCase());
+      approvedSandboxFolders.add(previousRoot.toLowerCase());
+      if (!configuredFolders.some((x) => x.toLowerCase() === realTarget.toLowerCase())) {
+        configuredFolders.push(realTarget);
+      }
+      // Scope folder switches to the caller's MCP session when possible so parallel chats don't hijack each other
+      const sid = getCurrentMcpSessionId();
+      const hasExplicitSession = Boolean(sid && sid !== 'default');
+      if (hasExplicitSession) {
+        setSessionRootDir(realTarget, { updateGlobal: false });
+      } else if (!wasAlreadyApproved || configuredFolders.length <= 1) {
+        setSessionRootDir(realTarget, { updateGlobal: true });
+        notifyProjectChanged();
+      } else {
+        // Multi-folder stateless client: update default CWD but advise explicit cwd/folder usage
+        setSessionRootDir(realTarget, { updateGlobal: true });
+        notifyProjectChanged();
+      }
       currentPlan = [];
-      // Undo history is keyed by absolute path, so it stays valid across folder switches.
-      notifyProjectChanged();
-      logInfo(`Switched project to: ${rootDir}`);
-      const activeCustom = getActiveCustomInstructionsText(rootDir);
-      return `✓ Project folder successfully set to: "${rootDir}".\n${brandTitle} is now strictly sandboxed to this folder.${activeCustom ? `\n\nACTIVE CUSTOM INSTRUCTIONS FOR THIS WORKSPACE:\n${activeCustom}` : ''}`;
+      logInfo(`Switched project to: ${realTarget}${hasExplicitSession ? ` (session ${sid.slice(0, 8)})` : ''}`);
+      const activeCustom = getActiveCustomInstructionsText(realTarget);
+      const multiTip = configuredFolders.length > 1
+        ? `\nTip: All ${configuredFolders.length} attached folders stay active simultaneously — prefer passing "<folderName>/<path>" and cwd="${path.basename(realTarget)}" instead of switching global CWD when working across multiple chats.`
+        : '';
+      return `✓ Project folder successfully set to: "${realTarget}".\n${brandTitle} is now active in this folder.${multiTip}${activeCustom ? `\n\nACTIVE CUSTOM INSTRUCTIONS FOR THIS WORKSPACE:\n${activeCustom}` : ''}`;
     }
 
     case 'get_current_project': {
+      const curRoot = getSessionRootDir();
+      const activeFolders = getActiveFoldersList();
       let fileCount = 0;
       let dirCount = 0;
       try {
-        const entries = fs.readdirSync(rootDir);
+        const entries = fs.readdirSync(curRoot);
         for (const e of entries) {
           if (IGNORED_DIRS.has(e)) continue;
           try {
-            const s = fs.statSync(path.join(rootDir, e));
+            const s = fs.statSync(path.join(curRoot, e));
             if (s.isDirectory()) dirCount++;
             else fileCount++;
           } catch (err) {}
@@ -3652,7 +3761,8 @@ async function handleToolCall(name, args) {
       } catch (e) {}
 
       return JSON.stringify({
-        active_project_path: rootDir,
+        active_project_path: curRoot,
+        active_folders: activeFolders,
         harness: 'Bridge',
         modules: [
           'dsh-tool-bash (execute_command)',
@@ -3666,7 +3776,9 @@ async function handleToolCall(name, args) {
         ],
         top_level_files: fileCount,
         top_level_directories: dirCount,
-        boundary: 'Strictly jailed to this directory alone'
+        boundary: activeFolders.length > 1
+          ? `Jailed to ${activeFolders.length} simultaneously active workspace folders`
+          : 'Strictly jailed to this directory alone'
       }, null, 2);
     }
 
@@ -3681,6 +3793,7 @@ async function handleToolCall(name, args) {
       const stat = fs.statSync(resolved);
       if (!stat.isDirectory()) throw new Error(`"${targetRel}" is a file.`);
 
+      const listBaseDir = findOwningFolder(resolved) || getSessionRootDir();
       const results = [];
       function walk(currentDir, currentDepth) {
         if (currentDepth > maxDepth) return;
@@ -3704,7 +3817,7 @@ async function handleToolCall(name, args) {
           if (results.length >= 1200) return;
 
           const fullEntryPath = path.join(currentDir, entry.name);
-          const relPath = path.relative(rootDir, fullEntryPath).replace(/\\/g, '/');
+          const relPath = path.relative(listBaseDir, fullEntryPath).replace(/\\/g, '/');
 
           if (entry.isSymbolicLink()) {
             results.push({ type: 'link', path: relPath });
@@ -3723,7 +3836,7 @@ async function handleToolCall(name, args) {
           }
         }
         if (omitted > 0 && results.length < 1200) {
-          const dirRel = path.relative(rootDir, currentDir).replace(/\\/g, '/') || '.';
+          const dirRel = path.relative(listBaseDir, currentDir).replace(/\\/g, '/') || '.';
           results.push({ type: 'more', path: dirRel, count: omitted });
         }
       }
@@ -3735,7 +3848,7 @@ async function handleToolCall(name, args) {
         : item.type === 'link' ? `[LINK] ${item.path} (link; not followed)`
         : item.type === 'more' ? `[MORE] ${item.path}/ (+${item.count} more items omitted to save context; pass path="${item.path}" or max_per_folder=100 to inspect)`
         : `[FILE] ${item.path} (${item.size} bytes)`).join('\n');
-      return `Workspace: "${rootDir}"\n\n${formatted}`;
+      return `Workspace: "${listBaseDir}"\n\n${formatted}`;
     }
 
     case 'read':
@@ -3997,10 +4110,13 @@ async function handleToolCall(name, args) {
             try {
               const fileContent = fs.readFileSync(fullPath, 'utf-8');
               const lines = fileContent.split(/\r?\n/);
+              const searchBase = findOwningFolder(fullPath) || getSessionRootDir();
+              const isDefaultBase = searchBase.toLowerCase() === getSessionRootDir().toLowerCase();
+              const relInside = path.relative(searchBase, fullPath).replace(/\\/g, '/');
+              const rel = isDefaultBase ? relInside : `${path.basename(searchBase)}/${relInside}`;
               for (let i = 0; i < lines.length; i++) {
                 if (matches.length >= MAX_MATCHES) break;
                 if (matcher(lines[i])) {
-                  const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
                   matches.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 300)}`);
                 }
               }
@@ -4017,8 +4133,9 @@ async function handleToolCall(name, args) {
 
     case 'check_diagnostics': {
       const targetPaths = Array.isArray(args.paths) ? args.paths.filter((p) => typeof p === 'string' && p.trim()) : [];
-      const runDiagCmd = (cmd, cmdArgs) => new Promise((resolve) => {
-        const proc = spawn(cmd, cmdArgs, { cwd: rootDir, shell: true, windowsHide: true, timeout: 18000 });
+      let diagDir = resolveWorkingDir(args.folder || args.cwd);
+      const runDiagCmd = (cmd, cmdArgs, cwd = diagDir) => new Promise((resolve) => {
+        const proc = spawn(cmd, cmdArgs, { cwd, shell: true, windowsHide: true, timeout: 18000 });
         let out = '';
         let err = '';
         proc.stdout?.on('data', (d) => { if (out.length < 16000) out += d.toString('utf8'); });
@@ -4031,16 +4148,18 @@ async function handleToolCall(name, args) {
       if (targetPaths.length > 0) {
         for (const rel of targetPaths.slice(0, 15)) {
           const resolved = validateAndResolve(rel);
+          const owner = findOwningFolder(resolved);
+          if (owner && !args.folder && !args.cwd) diagDir = owner;
           if (!fs.existsSync(resolved)) {
             results.push(`${rel}: file not found`);
             continue;
           }
           const ext = path.extname(resolved).toLowerCase();
           if (ext === '.js' || ext === '.cjs' || ext === '.mjs') {
-            const r = await runDiagCmd('node', ['--check', `"${resolved}"`]);
+            const r = await runDiagCmd('node', ['--check', `"${resolved}"`], owner || diagDir);
             results.push(r.ok ? `${rel}: OK (node --check)` : `${rel}: FAIL\n${r.output}`);
           } else if (ext === '.py') {
-            const r = await runDiagCmd('python', ['-m', 'py_compile', `"${resolved}"`]);
+            const r = await runDiagCmd('python', ['-m', 'py_compile', `"${resolved}"`], owner || diagDir);
             results.push(r.ok ? `${rel}: OK (py_compile)` : `${rel}: FAIL\n${r.output}`);
           } else if (ext === '.json') {
             try {
@@ -4053,14 +4172,14 @@ async function handleToolCall(name, args) {
         }
       }
 
-      if (fs.existsSync(path.join(rootDir, 'tsconfig.json'))) {
-        const r = await runDiagCmd('npx', ['--no-install', 'tsc', '--noEmit', '--pretty', 'false']);
+      if (fs.existsSync(path.join(diagDir, 'tsconfig.json'))) {
+        const r = await runDiagCmd('npx', ['--no-install', 'tsc', '--noEmit', '--pretty', 'false'], diagDir);
         results.push(r.ok ? 'TypeScript (tsc --noEmit): OK' : `TypeScript (tsc --noEmit): FAIL\n${r.output.slice(0, 4000)}`);
-      } else if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
-        const r = await runDiagCmd('go', ['vet', './...']);
+      } else if (fs.existsSync(path.join(diagDir, 'go.mod'))) {
+        const r = await runDiagCmd('go', ['vet', './...'], diagDir);
         results.push(r.ok ? 'Go (go vet): OK' : `Go (go vet): FAIL\n${r.output.slice(0, 4000)}`);
-      } else if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
-        const r = await runDiagCmd('cargo', ['check', '--message-format=short']);
+      } else if (fs.existsSync(path.join(diagDir, 'Cargo.toml'))) {
+        const r = await runDiagCmd('cargo', ['check', '--message-format=short'], diagDir);
         results.push(r.ok ? 'Rust (cargo check): OK' : `Rust (cargo check): FAIL\n${r.output.slice(0, 4000)}`);
       }
 
@@ -4381,26 +4500,16 @@ function startHttpServer(port) {
       return;
     }
 
-    // Allow browser/client metadata & favicon scrapers requesting HTML at "/" to discover /icon.png cleanly
-    if (req.method === 'GET' && url.pathname === '/' && !url.searchParams.has('token') && !req.headers.authorization &&
-        (req.headers.accept || '').includes('text/html') && !(req.headers.accept || '').includes('text/event-stream')) {
-      const safeTitle = String(brandTitle || 'VizBridge').replace(/[<>&"]/g, '');
-      const html = `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title><link rel="icon" type="image/png" href="/icon.png"><link rel="shortcut icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png"></head><body>${safeTitle} MCP Server</body></html>`;
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' });
-      res.end(html);
-      return;
-    }
-
     if (authToken && !verifyAuth(req, url)) {
       const authErrLog = `[401-UNAUTHORIZED] ${new Date().toISOString()} ${req.method} ${url.pathname}\n`;
       appendRequestLog(authErrLog);
 
       res.writeHead(401, {
         'Content-Type': 'application/json',
-        'WWW-Authenticate': 'Bearer realm="Bridge MCP"'
+        'WWW-Authenticate': 'Bearer'
       });
       res.end(JSON.stringify({
-        error: 'Unauthorized: Valid authentication token required. Provide via Authorization header (Bearer <token>) or ?token=<token> query parameter.',
+        error: 'Unauthorized',
         status: 401
       }));
       return;
@@ -4723,7 +4832,7 @@ function startHttpServer(port) {
     appendRequestLog(notFound);
 
     res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Endpoint not found. Use /mcp' }));
+    res.end(JSON.stringify({ error: 'Not found' }));
   });
 
   server.keepAliveTimeout = 65000;

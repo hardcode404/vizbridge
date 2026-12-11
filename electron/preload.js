@@ -39,6 +39,10 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   deleteConversation: (id, conversationId) => ipcRenderer.invoke('bridge:delete-conversation', { id, conversationId }),
   pinConversation: (id, conversationId, pinned) => ipcRenderer.invoke('bridge:pin-conversation', { id, conversationId, pinned }),
   regenerateAuthToken: (id) => ipcRenderer.invoke('bridge:regenerate-auth-token', id),
+  getRotationReminder: () => ipcRenderer.invoke('bridge:get-rotation-reminder'),
+  snoozeRotationReminder: (disable = false) => ipcRenderer.invoke('bridge:snooze-rotation-reminder', Boolean(disable)),
+  rotateTailscaleHostname: (customHostname = '') => ipcRenderer.invoke('bridge:rotate-tailscale-hostname', customHostname),
+  performRotation: (opts = {}) => ipcRenderer.invoke('bridge:perform-rotation', opts),
   getStepDiff: (conversationId, stepId, instId = '') =>
     ipcRenderer.invoke('bridge:get-step-diff', { conversationId, stepId, instId }),
   revertSingleStep: (id, conversationId, stepId) => ipcRenderer.invoke('bridge:revert-single-step', { id, conversationId, stepId }),
@@ -75,6 +79,9 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   getSettings: () => ipcRenderer.invoke('bridge:get-settings'),
   updateSettings: (patch, applyModeToExisting = false) =>
     ipcRenderer.invoke('bridge:update-settings', { patch, applyModeToExisting }),
+  getLanStatus: () => ipcRenderer.invoke('bridge:get-lan-status'),
+  setLanPassword: (password) => ipcRenderer.invoke('bridge:set-lan-password', password),
+  revokeLanSessions: () => ipcRenderer.invoke('bridge:revoke-lan-sessions'),
   testExternalMcp: (config) => ipcRenderer.invoke('bridge:test-external-mcp', config),
 
   onInstanceUpdated: (cb) => {

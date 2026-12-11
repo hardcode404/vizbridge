@@ -5,9 +5,11 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage } = require('electron');
 const { InstanceManager } = require('./instance-manager');
+const { createLanControlServer } = require('./lan-server');
 
 let mainWindow = null;
 let instanceManager = null;
+let lanServer = null;
 let tray = null;
 let isQuitting = false;
 
@@ -267,6 +269,22 @@ function registerIpcHandlers() {
     return instanceManager.regenerateAuthToken(id);
   });
 
+  ipcMain.handle('bridge:get-rotation-reminder', () => {
+    return instanceManager.getRotationReminderStatus();
+  });
+
+  ipcMain.handle('bridge:snooze-rotation-reminder', (_event, disable = false) => {
+    return instanceManager.snoozeRotationReminder(Boolean(disable));
+  });
+
+  ipcMain.handle('bridge:rotate-tailscale-hostname', (_event, customHostname = '') => {
+    return instanceManager.rotateTailscaleHostname(customHostname);
+  });
+
+  ipcMain.handle('bridge:perform-rotation', (_event, opts = {}) => {
+    return instanceManager.performScheduledRotation(opts || {});
+  });
+
   ipcMain.handle('bridge:get-step-diff', (_event, { conversationId, stepId, instId }) => {
     return instanceManager.getStepDiff(conversationId, stepId, instId || '');
   });
@@ -393,14 +411,32 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle('bridge:update-settings', (_event, { patch, applyModeToExisting }) => {
+  ipcMain.handle('bridge:update-settings', async (_event, { patch, applyModeToExisting }) => {
     const updated = instanceManager.updateSettings(patch, { applyModeToExisting: Boolean(applyModeToExisting) });
     syncTrayState();
     syncBrandingState();
+    if (lanServer) {
+      await lanServer.syncFromSettings();
+    }
     return {
       ...updated,
       effectiveBrandIcon: instanceManager.getEffectiveBrandIcon()
     };
+  });
+
+  ipcMain.handle('bridge:get-lan-status', () => {
+    return lanServer ? lanServer.getStatus() : { running: false, enabled: false, port: 3790, hasPassword: false, urls: [], tailscaleUrls: [], activeSessions: 0 };
+  });
+
+  ipcMain.handle('bridge:set-lan-password', async (_event, password) => {
+    const settings = instanceManager.setLanPassword(password);
+    const status = lanServer ? await lanServer.syncFromSettings() : null;
+    return { ok: true, settings, status };
+  });
+
+  ipcMain.handle('bridge:revoke-lan-sessions', () => {
+    const revoked = lanServer ? lanServer.revokeAllSessions() : 0;
+    return { ok: true, revoked, status: lanServer ? lanServer.getStatus() : null };
   });
 
   ipcMain.handle('bridge:test-external-mcp', async (_event, config) => {
@@ -410,6 +446,10 @@ function registerIpcHandlers() {
 
 app.whenReady().then(async () => {
   instanceManager = new InstanceManager();
+  lanServer = createLanControlServer({
+    instanceManager,
+    sessionsFilePath: path.join(instanceManager.bridgeHomeDir, 'lan-sessions.json')
+  });
 
   instanceManager.on('instance-updated', (data) => sendToRenderer('bridge:instance-updated', data));
   instanceManager.on('instance-log', (data) => sendToRenderer('bridge:instance-log', data));
@@ -421,6 +461,7 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   createWindow();
   syncTrayState();
+  lanServer.syncFromSettings().catch(() => {});
 
   // Auto-resume saved instances after window is ready
   mainWindow.webContents.once('did-finish-load', () => {
@@ -439,6 +480,9 @@ app.on('before-quit', async (event) => {
   event.preventDefault();
   isQuitting = true;
   destroyTray();
+  if (lanServer) {
+    await lanServer.destroy();
+  }
   if (instanceManager) {
     await instanceManager.shutdown();
   }

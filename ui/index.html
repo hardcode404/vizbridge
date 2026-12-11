@@ -327,7 +327,10 @@
                     <div class="meta-cell">
                       <div class="field-label-row">
                         <span class="field-caption">TUNNEL PROVIDER</span>
-                        <button id="btnTailscaleGuide" class="link-btn">Setup Guide ↗</button>
+                        <div class="inline-row" style="gap: 8px;">
+                          <button id="btnRotateTailscaleHost" class="link-btn hidden" type="button" title="Change this PC's Tailscale MagicDNS hostname prefix (vb-xxxxxx)">Rotate Hostname</button>
+                          <button id="btnTailscaleGuide" class="link-btn" type="button">Setup Guide ↗</button>
+                        </div>
                       </div>
                       <select id="tunnelProviderSelect" class="select-input">
                         <option value="cloudflare">Cloudflare Quick Tunnel</option>
@@ -700,6 +703,7 @@
           <button type="button" class="modal-tab" data-stab="instructions">System Instructions</button>
           <button type="button" class="modal-tab" data-stab="context">Context &amp; Skills</button>
           <button type="button" class="modal-tab" data-stab="general">General &amp; Tunnels</button>
+          <button type="button" class="modal-tab" data-stab="lan">LAN &amp; Mobile</button>
           <button type="button" class="modal-tab" data-stab="browser">Browser &amp; Tools</button>
         </div>
       </div>
@@ -879,7 +883,68 @@
           <div class="form-row">
             <label class="checkbox-label"><input id="chkAutoResume" type="checkbox" /> Automatically resume active instances on app launch</label>
             <label class="checkbox-label"><input id="chkNotifyRegen" type="checkbox" /> Show popup when Cloudflare link regenerates on startup</label>
+            <label class="checkbox-label"><input id="chkWeeklyRotationReminder" type="checkbox" /> Weekly popup reminder to rotate auth tokens &amp; Tailscale hostname</label>
             <label class="checkbox-label"><input id="chkMinimizeToTray" type="checkbox" /> Minimize to System Tray when closing window</label>
+          </div>
+        </div>
+
+        <div id="stab-lan" class="settings-pane">
+          <div class="ag-group">
+            <div class="ag-row">
+              <div>
+                <div class="ag-label">Enable LAN Mobile Control</div>
+                <div class="ag-sub">Serve a password-protected, mobile-friendly dashboard on your home Wi-Fi or private Tailscale IP so you can approve prompts, manage instances, and inspect chats from your phone.</div>
+              </div>
+              <input id="chkLanEnabled" type="checkbox" style="width:16px;height:16px;accent-color:var(--accent);flex-shrink:0;" />
+            </div>
+            <div class="ag-row">
+              <div>
+                <div class="ag-label">LAN Control Port</div>
+                <div class="ag-sub">Dedicated local port (never exposed via Cloudflare/Tailscale Funnel)</div>
+              </div>
+              <input id="setLanPort" type="number" min="1024" max="65000" class="text-input" style="width: 110px;" value="3790" />
+            </div>
+          </div>
+
+          <div class="ag-group" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;">
+            <div class="inline-between">
+              <div>
+                <div class="ag-label">Access Password</div>
+                <div class="ag-sub">Required before enabling LAN Control. Stored as a salted scrypt hash; phones stay signed in automatically for 30 days via HttpOnly cookie.</div>
+              </div>
+              <span id="lanPwdStatusBadge" class="status-cluster">Not Set</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-row">
+                <label for="setLanPassword">New Password (min 4 chars)</label>
+                <input id="setLanPassword" type="password" class="text-input" placeholder="Enter password" autocomplete="new-password" />
+              </div>
+              <div class="form-row">
+                <label for="setLanPasswordConfirm">Confirm Password</label>
+                <input id="setLanPasswordConfirm" type="password" class="text-input" placeholder="Re-enter password" autocomplete="new-password" />
+              </div>
+            </div>
+            <div class="inline-between">
+              <span class="muted" style="font-size:11.5px;">Rate limited: 5 wrong attempts lock out an IP for 10 minutes.</span>
+              <button id="btnSaveLanPassword" type="button" class="btn btn-secondary btn-sm">Set / Update Password</button>
+            </div>
+          </div>
+
+          <div class="ag-group" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;">
+            <div class="inline-between">
+              <div>
+                <div class="ag-label">Mobile Access URLs &amp; Active Sessions</div>
+                <div id="lanStatusLine" class="ag-sub">Disabled</div>
+              </div>
+              <div class="inline-row">
+                <button id="btnRefreshLanStatus" type="button" class="btn btn-ghost btn-xs">Refresh</button>
+                <button id="btnRevokeLanSessions" type="button" class="btn btn-danger-outline btn-xs">Sign Out All Devices</button>
+              </div>
+            </div>
+            <div id="lanUrlsList" class="list-stack"></div>
+            <div class="muted" style="font-size:11.5px;">
+              Security tip: Only enable on trusted home Wi-Fi (or connect via your private Tailscale <code>100.x.y.z</code> IP for WireGuard encryption). Windows Firewall may prompt once to allow Private networks.
+            </div>
           </div>
         </div>
 
@@ -914,6 +979,7 @@
         <div class="guide-status-box">
           <div id="tsStatusSummary"><strong>Status:</strong> <span class="muted">Click Check Status to inspect local Tailscale setup.</span></div>
           <div class="inline-row">
+            <button id="btnGuideRotateTsHost" type="button" class="btn btn-secondary btn-sm" title="Change this PC's Tailscale MagicDNS hostname prefix (vb-xxxxxx)">Rotate Hostname</button>
             <button id="btnGuideBrowseTs" type="button" class="btn btn-secondary btn-sm">Browse Path…</button>
             <button id="btnCheckTailscale" type="button" class="btn btn-secondary btn-sm">Check Status</button>
           </div>
@@ -1019,6 +1085,44 @@
         </div>
       </div>
       <div class="modal-footer"><button id="btnCloseExtMcps" type="button" class="btn btn-primary">Done</button></div>
+    </div>
+  </div>
+
+  <!-- Modal: Weekly Security Rotation Reminder -->
+  <div id="rotationReminderModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Weekly Security Check-In</h3>
+      </div>
+      <div class="modal-body">
+        <p id="rotationReminderIntro" class="muted" style="margin-bottom: 12px;">
+          It has been over a week since your last credential rotation. Rotating your MCP auth token (and optionally your Tailscale hostname) helps keep public tunnel endpoints secure.
+        </p>
+        <div id="rotationDueList" class="list-stack" style="margin-bottom: 12px;"></div>
+        <div class="ag-group">
+          <label class="checkbox-label" style="padding: 10px 12px;">
+            <input id="chkRotateTokensNow" type="checkbox" checked />
+            <span><strong>Regenerate Auth Token(s)</strong> — invalidates previous tokens immediately</span>
+          </label>
+          <label id="rotateTailscaleRow" class="checkbox-label hidden" style="padding: 10px 12px; border-top: 1px solid var(--border);">
+            <input id="chkRotateTailscaleNow" type="checkbox" />
+            <span>
+              <strong>Rotate Tailscale Hostname</strong>
+              <span id="rotateTailscaleSub" class="muted" style="display:block; font-size:11.5px; margin-top:2px;">Changes this machine's prefix to a fresh random <code>vb-xxxxxx</code> name (the <code>.tail….ts.net</code> suffix stays fixed unless changed in Tailscale Admin).</span>
+            </span>
+          </label>
+        </div>
+        <p class="muted" style="font-size: 11.5px; margin-top: 10px;">
+          After rotating, paste the newly copied MCP Endpoint URL into Gemini / Claude / ChatGPT.
+        </p>
+      </div>
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button id="btnDisableRotationReminder" type="button" class="btn btn-ghost btn-sm">Don't Ask Again</button>
+        <div class="inline-row">
+          <button id="btnSnoozeRotationReminder" type="button" class="btn btn-secondary">Remind in 7 Days</button>
+          <button id="btnDoRotationNow" type="button" class="btn btn-primary">Rotate Selected Now</button>
+        </div>
+      </div>
     </div>
   </div>
 

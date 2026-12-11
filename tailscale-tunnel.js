@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 
 const TAILSCALE_HTTPS_PORTS = [443, 8443, 10000];
@@ -88,6 +89,86 @@ function buildTailscalePublicUrl(dnsName, httpsPort = 443) {
   return Number(httpsPort) === 443
     ? `https://${cleanHost}`
     : `https://${cleanHost}:${Number(httpsPort)}`;
+}
+
+function generateRandomTailscaleHostname(prefix = 'vb') {
+  const cleanPrefix = String(prefix || 'vb').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'vb';
+  return `${cleanPrefix}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function sanitizeTailscaleHostname(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63)
+    .replace(/-+$/, '');
+  if (!cleaned || cleaned.length < 2 || !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+async function rotateTailscaleHostname(customBin, requestedHostname = '') {
+  const bin = customBin || findTailscaleBinary();
+  if (!bin) {
+    return {
+      ok: false,
+      error: 'Tailscale CLI not found. Install Tailscale from https://tailscale.com/download and sign in.'
+    };
+  }
+
+  const before = await getTailscaleStatus(bin);
+  if (!before.ok) {
+    return { ok: false, error: before.error || 'Tailscale is not connected.' };
+  }
+
+  const nextHost = requestedHostname
+    ? sanitizeTailscaleHostname(requestedHostname)
+    : generateRandomTailscaleHostname('vb');
+  if (!nextHost) {
+    return { ok: false, error: 'Invalid hostname. Use 2-63 lowercase letters, numbers, or hyphens.' };
+  }
+
+  const setRes = await execFileAsync(bin, ['set', `--hostname=${nextHost}`], { timeout: 15000 });
+  if (!setRes.ok) {
+    const combined = `${setRes.stderr}\n${setRes.stdout}\n${setRes.error}`.trim();
+    const needsOp = /access denied|permission|operator|not allowed|must be root/i.test(combined);
+    const hint = needsOp && process.platform === 'win32'
+      ? ' Run once in an Administrator terminal: tailscale set --operator=%USERNAME%'
+      : '';
+    return {
+      ok: false,
+      hostname: nextHost,
+      previousDnsName: before.dnsName,
+      error: `${combined || 'Failed to update Tailscale hostname.'}${hint}`.trim()
+    };
+  }
+
+  // Wait briefly for Tailscale control plane to propagate the new MagicDNS hostname
+  let latestDns = before.dnsName;
+  for (let i = 0; i < 8; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const st = await getTailscaleStatus(bin);
+    if (st.ok && st.dnsName) {
+      latestDns = st.dnsName;
+      if (st.dnsName.toLowerCase().startsWith(`${nextHost}.`)) break;
+    }
+  }
+
+  // Fallback construct if Tailscale DNS propagation is slightly slower than 4s
+  if (latestDns && !latestDns.toLowerCase().startsWith(`${nextHost}.`) && before.dnsName.includes('.')) {
+    const suffix = before.dnsName.slice(before.dnsName.indexOf('.'));
+    latestDns = `${nextHost}${suffix}`;
+  }
+
+  return {
+    ok: true,
+    hostname: nextHost,
+    previousDnsName: before.dnsName,
+    dnsName: latestDns
+  };
 }
 
 async function getTailscaleStatus(customBin) {
@@ -238,8 +319,16 @@ function createTailscaleTunnelManager({
         if (!st.ok) {
           onLog(`Tailscale health check failed: ${st.error}`);
           onStateChange({ status: 'reconnecting', error: st.error });
-        } else if (activeUrl) {
-          onStateChange({ status: 'online', url: activeUrl });
+        } else {
+          const latestUrl = buildTailscalePublicUrl(st.dnsName, httpsPort) || activeUrl;
+          if (latestUrl && latestUrl !== activeUrl) {
+            activeUrl = latestUrl;
+            onLog(`Tailscale MagicDNS hostname updated: ${activeUrl}`);
+            onTunnelReady({ url: activeUrl });
+          }
+          if (activeUrl) {
+            onStateChange({ status: 'online', url: activeUrl });
+          }
         }
       }, healthCheckIntervalMs);
       if (typeof healthTimer.unref === 'function') healthTimer.unref();
@@ -275,6 +364,9 @@ module.exports = {
   findTailscaleBinary,
   extractTailscaleActionUrl,
   buildTailscalePublicUrl,
+  generateRandomTailscaleHostname,
+  sanitizeTailscaleHostname,
+  rotateTailscaleHostname,
   getTailscaleStatus,
   createTailscaleTunnelManager
 };

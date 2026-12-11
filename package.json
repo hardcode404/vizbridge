@@ -1,6 +1,6 @@
 {
   "name": "@markmayandi/bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Universal Local-to-Web AI Coding Harness — Connect Local Workspaces to Gemini, Claude, ChatGPT & DeepSeek via Secure MCP",
   "main": "electron/main.js",
   "bin": {
