@@ -234,6 +234,20 @@ test('InstanceManager performance optimizations: batched cmd-output, trimmed inl
     assert.equal(fullCmd.outputTruncated, false);
     assert.equal(fullCmd.output.length, cmdSummary.outputLength);
 
+    // 2b. clearExitedCommands removes exited/stopped commands while keeping running ones
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-done-1', command: 'echo ok', cwd: projDir });
+    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-done-1', code: 0, status: 'exited' });
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-fail-1', command: 'exit 1', cwd: projDir });
+    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-fail-1', code: 1, status: 'exited' });
+    assert.equal(manager.getInstance(inst.id).commands.length, 3);
+    const removedCount = manager.clearExitedCommands(inst.id);
+    assert.equal(removedCount, 2);
+    const remainingCmds = manager.getInstance(inst.id).commands;
+    assert.equal(remainingCmds.length, 1);
+    assert.equal(remainingCmds[0].id, 'cmd-perf-1');
+    assert.equal(remainingCmds[0].status, 'running');
+    assert.equal(manager.clearExitedCommands(inst.id), 0);
+
     // 3. _serializeInstance() uses cached/async git & cached checkpoints without blocking main thread
     const t0 = performance.now();
     for (let i = 0; i < 20; i++) {

@@ -139,10 +139,15 @@ test('LAN Control server enforces scrypt password auth, 30-day persistent cookie
     await lan.start(port);
     assert.equal(lan.getStatus().running, true);
 
-    // Mobile UI HTML serves cleanly on /
+    // Mobile UI HTML & Markdown renderer script serve cleanly
     const htmlRes = await httpRequest(port, '/');
     assert.equal(htmlRes.status, 200);
     assert.match(htmlRes.text, /LAN Mobile Control/);
+    assert.match(htmlRes.text, /\/md-diff\.js/);
+
+    const mdJsRes = await httpRequest(port, '/md-diff.js');
+    assert.equal(mdJsRes.status, 200);
+    assert.match(mdJsRes.text, /renderMarkdown/);
 
     // Protected API rejects unauthenticated requests
     const unauth = await httpRequest(port, '/api/state');
@@ -202,6 +207,22 @@ test('LAN Control server enforces scrypt password auth, 30-day persistent cookie
     });
     assert.equal(modeRes.status, 200);
     assert.equal(manager.getInstance(inst.id).approvalMode, 'review');
+
+    // Clear exited commands via LAN API (keeps running commands)
+    const rt = manager.instances.get(inst.id);
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-run', command: 'npm run dev', cwd: projDir });
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-done', command: 'npm test', cwd: projDir });
+    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'lan-cmd-done', code: 0, status: 'exited' });
+    const clearCmdRes = await httpRequest(port, `/api/instances/${inst.id}/commands/clear-exited`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(clearCmdRes.status, 200);
+    assert.equal(clearCmdRes.json.ok, true);
+    assert.equal(clearCmdRes.json.removed, 1);
+    assert.equal(manager.getInstance(inst.id).commands.length, 1);
+    assert.equal(manager.getInstance(inst.id).commands[0].id, 'lan-cmd-run');
 
     // Host PC power endpoint: requires auth, confirm=true, and valid action
     const powerNoAuth = await httpRequest(port, '/api/system/power', {

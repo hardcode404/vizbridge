@@ -76,6 +76,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   resetContextMeter: (id, conversationId = '') => ipcRenderer.invoke('bridge:reset-context-meter', { id, conversationId }),
   pickBrandIcon: () => ipcRenderer.invoke('bridge:pick-brand-icon'),
   stopCommand: (id, cmdId) => ipcRenderer.invoke('bridge:stop-command', { id, cmdId }),
+  clearExitedCommands: (id) => ipcRenderer.invoke('bridge:clear-exited-commands', id),
   getCommandOutput: (id, cmdId) => ipcRenderer.invoke('bridge:get-command-output', { id, cmdId }),
   getSettings: () => ipcRenderer.invoke('bridge:get-settings'),
   updateSettings: (patch, applyModeToExisting = false) =>

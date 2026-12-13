@@ -1794,7 +1794,11 @@ function formatCommandLogText(cmd, instId = '') {
 function updateCmdLogModalIfOpen(inst) {
   if (!state.activeCmdLog || state.activeCmdLog.instId !== inst.id) return;
   const cmd = inst.commands.find((c) => c.id === state.activeCmdLog.cmdId);
-  if (!cmd) return;
+  if (!cmd) {
+    state.activeCmdLog = null;
+    el('cmdLogModal').classList.add('hidden');
+    return;
+  }
   el('cmdLogTitle').textContent = `Command: ${cmd.command}`;
   el('cmdLogMeta').textContent = `Status: ${cmd.status}${cmd.code !== null ? ` (exit ${cmd.code})` : ''} · Started: ${formatTime(cmd.startTime)}`;
   const pre = el('cmdLogContent');
@@ -1807,8 +1811,22 @@ function updateCmdLogModalIfOpen(inst) {
 
 function renderCommandsTab(inst) {
   const list = el('commandsList');
+  const cmds = Array.isArray(inst.commands) ? inst.commands : [];
+  const runningCount = cmds.filter((c) => c.status === 'running').length;
+  const exitedCount = cmds.length - runningCount;
+
+  const metaEl = el('commandsSummaryMeta');
+  if (metaEl) {
+    metaEl.textContent = cmds.length ? `${runningCount} running · ${exitedCount} exited` : '';
+  }
+  const clearBtn = el('btnClearExitedCommands');
+  if (clearBtn) {
+    clearBtn.disabled = exitedCount === 0;
+    clearBtn.textContent = exitedCount > 0 ? `Clear Exited (${exitedCount})` : 'Clear Exited';
+  }
+
   list.innerHTML = '';
-  if (!inst.commands.length) {
+  if (!cmds.length) {
     list.innerHTML = `
       <div class="empty-inline">
         <div style="font-size:13.5px; font-weight:600; color:var(--text); margin-bottom:4px;">No shell commands executed yet</div>
@@ -1816,9 +1834,10 @@ function renderCommandsTab(inst) {
         <span class="summary-badge approval mode-${inst.approvalMode}" style="cursor:default;">Approval Mode: ${escapeHtml(approvalLabel(inst.approvalMode))}</span>
       </div>
     `;
+    updateCmdLogModalIfOpen(inst);
     return;
   }
-  const sorted = [...inst.commands].sort((a, b) => ((b.status === 'running') - (a.status === 'running')) || ((b.startTime || 0) - (a.startTime || 0)));
+  const sorted = [...cmds].sort((a, b) => ((b.status === 'running') - (a.status === 'running')) || ((b.startTime || 0) - (a.startTime || 0)));
   for (const cmd of sorted) {
     const isRunning = cmd.status === 'running';
     const row = document.createElement('div');
@@ -2102,7 +2121,10 @@ function openConvModal(mode, inst, conv = null) {
   else {
     folderRow.classList.remove('hidden');
     const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
-    el('convFolderSelect').innerHTML = folders.map((f) => `<option value="${escapeHtml(f)}" ${f.toLowerCase() === inst.projectDir.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
+    const viewedFolder = getViewedFolderPath(inst);
+    const preferredFolder = folders.find((f) => f.toLowerCase() === String(viewedFolder || '').toLowerCase()) || inst.projectDir;
+    el('convFolderSelect').innerHTML = folders.map((f) => `<option value="${escapeHtml(f)}" ${f.toLowerCase() === preferredFolder.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
+    el('convFolderSelect').value = preferredFolder;
   }
   el('convModal').classList.remove('hidden');
   setTimeout(() => el('convTitleInput').focus(), 20);
@@ -2910,6 +2932,23 @@ el('btnCmdLogCopy').onclick = async () => {
   }
 };
 el('btnCmdLogStop').onclick = async () => { if (state.activeCmdLog) { await window.bridgeApi.stopCommand(state.activeCmdLog.instId, state.activeCmdLog.cmdId); showToast('Stop signal sent', 'info'); } };
+
+if (el('btnClearExitedCommands')) {
+  el('btnClearExitedCommands').onclick = async () => {
+    const inst = getSelectedInstance();
+    if (!inst) return;
+    const removed = await window.bridgeApi.clearExitedCommands(inst.id);
+    if (removed > 0) {
+      for (const key of Array.from(state.cmdFullOutputCache.keys())) {
+        if (!key.startsWith(`${inst.id}::`)) continue;
+        const cmdId = key.slice(inst.id.length + 2);
+        const stillRunning = (inst.commands || []).some((c) => c.id === cmdId && c.status === 'running');
+        if (!stillRunning) state.cmdFullOutputCache.delete(key);
+      }
+      showToast(`Cleared ${removed} exited command${removed === 1 ? '' : 's'}`, 'info');
+    }
+  };
+}
 
 el('btnCopyAllLogs').onclick = async () => {
   const inst = getSelectedInstance();

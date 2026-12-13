@@ -405,6 +405,10 @@ function registerIpcHandlers() {
     return instanceManager.stopCommand(id, cmdId);
   });
 
+  ipcMain.handle('bridge:clear-exited-commands', (_event, id) => {
+    return instanceManager.clearExitedCommands(id);
+  });
+
   ipcMain.handle('bridge:get-command-output', (_event, { id, cmdId }) => {
     return instanceManager.getCommandOutput(id, cmdId);
   });

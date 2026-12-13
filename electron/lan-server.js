@@ -328,6 +328,23 @@ function createLanControlServer({
       return;
     }
 
+    if (method === 'GET' && pathname === '/md-diff.js') {
+      const mdDiffPath = path.join(uiDir, 'md-diff.js');
+      try {
+        const js = fs.readFileSync(mdDiffPath, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff'
+        });
+        res.end(js);
+      } catch (e) {
+        res.writeHead(404);
+        res.end();
+      }
+      return;
+    }
+
     if (method === 'GET' && (pathname === '/icon.svg' || pathname === '/icon.png' || pathname === '/favicon.ico')) {
       const isSvg = pathname === '/icon.svg';
       const filePath = path.join(imagesDir, isSvg ? 'vizbridge_logo.svg' : 'vizbridge_logo.png');
@@ -578,6 +595,14 @@ function createLanControlServer({
             alwaysAllowPrefix: body.alwaysAllowPrefix || ''
           });
           sendJson(res, 200, { ok });
+          return;
+        }
+
+        if (method === 'POST' && rest === '/commands/clear-exited') {
+          const removed = typeof instanceManager.clearExitedCommands === 'function'
+            ? instanceManager.clearExitedCommands(instId)
+            : 0;
+          sendJson(res, 200, { ok: true, removed });
           return;
         }
 

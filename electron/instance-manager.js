@@ -2896,6 +2896,27 @@ class InstanceManager extends EventEmitter {
     }
   }
 
+  clearExitedCommands(id) {
+    const inst = this.instances.get(id);
+    if (!inst) return 0;
+    let removed = 0;
+    for (const [cmdId, cmd] of Array.from(inst.commands.entries())) {
+      if (cmd && cmd.status === 'running') continue;
+      inst.commands.delete(cmdId);
+      const batchKey = `${id}::${cmdId}`;
+      const batch = this.cmdOutputBatches.get(batchKey);
+      if (batch) {
+        if (batch.timer) clearTimeout(batch.timer);
+        this.cmdOutputBatches.delete(batchKey);
+      }
+      removed += 1;
+    }
+    if (removed > 0) {
+      this._emitState(id);
+    }
+    return removed;
+  }
+
   async shutdown() {
     this.isShuttingDown = true;
     this._clearCmdOutputBatchesForInstance(null);
