@@ -656,7 +656,8 @@ function createLanControlServer({
               return;
             }
             const cpKey = conv.latestCheckpointId || conv.id;
-            const detail = instanceManager.getCheckpointDetail(conv.folder || inst.projectDir, cpKey);
+            const storageFolder = (conv.folder && String(conv.folder).toLowerCase() !== 'all') ? conv.folder : inst.projectDir;
+            const detail = instanceManager.getCheckpointDetail(storageFolder, cpKey);
             sendJson(res, 200, {
               ok: true,
               conversation: conv,

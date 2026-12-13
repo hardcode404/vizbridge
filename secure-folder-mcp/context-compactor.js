@@ -288,8 +288,8 @@ function createContextCompactor(options = {}) {
     }
   }
 
-  function touched() {
-    const root = getRoot();
+  function touched(rootPath) {
+    const root = rootPath || getRoot();
     if (!touchedByRoot.has(root)) touchedByRoot.set(root, new Map());
     return touchedByRoot.get(root);
   }
@@ -401,10 +401,10 @@ function createContextCompactor(options = {}) {
     return lines && lines.length ? `## ${title}\n${lines.map(l => `- ${l}`).join('\n')}\n` : '';
   }
 
-  function buildCheckpoint(id, shortId, title, convId, input, meterStats) {
-    const root = getRoot();
+  function buildCheckpoint(id, shortId, title, convId, input, meterStats, targetRoot) {
+    const root = targetRoot || getRoot();
     const plan = (getPlan() || []).map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`);
-    const files = Array.from(touched().entries()).slice(-MAX_LIST_ITEMS).map(([p, op]) => `${p} (${op})`);
+    const files = Array.from(touched(root).entries()).slice(-MAX_LIST_ITEMS).map(([p, op]) => `${p} (${op})`);
     const cmds = commands.map(c => `${c.ok ? 'ok' : 'failed'}: ${c.command}`);
     const jobs = (getJobs() || []).map(j => `#${j.id} [${j.status}] ${j.command}`);
     const git = gitStatus(root);
@@ -462,7 +462,8 @@ function createContextCompactor(options = {}) {
     const createdAt = now();
     const activeConv = getConversation();
     const convId = String(input.conversation_id || (activeConv && activeConv.id) || '').trim();
-    const dir = storeDir();
+    const targetRoot = input.folder || (activeConv && activeConv.folder) || getRoot();
+    const dir = storeDirFor(targetRoot);
     fs.mkdirSync(dir, { recursive: true });
     const existingEntries = readIndex(dir);
 
@@ -486,7 +487,7 @@ function createContextCompactor(options = {}) {
     adoptDefaultMeter(meterTargetId);
     const { key: meterKey, meter: activeMeter } = getMeter(meterTargetId);
     const before = activeMeter.tokens;
-    const md = buildCheckpoint(id, shortId, title, meterTargetId, { ...input, summary }, activeMeter);
+    const md = buildCheckpoint(id, shortId, title, meterTargetId, { ...input, summary }, activeMeter, targetRoot);
 
     const file = path.join(dir, `${id}.md`);
     const tmp = `${file}.tmp`;
@@ -498,7 +499,7 @@ function createContextCompactor(options = {}) {
       shortId,
       title,
       conversationId: meterTargetId,
-      folder: getRoot(),
+      folder: targetRoot,
       createdAt,
       tokensBefore: before,
       summaryPreview: clip(summary.replace(/\s+/g, ' '), 200)
@@ -550,11 +551,12 @@ function createContextCompactor(options = {}) {
     if (input.list) {
       return 'Listing other conversations is disabled for privacy. Omit conversation_id to automatically continue the latest conversation, or pass an explicit Conversation ID provided by the user.';
     }
-    const dir = storeDir();
+    const targetRoot = input.folder || getRoot();
+    const dir = storeDirFor(targetRoot);
     const entries = readIndex(dir);
     const query = input.conversation_id || input.checkpoint_id || '';
     if (!entries.length && !query) {
-      return `No saved conversation context found for ${getRoot()} yet. Start working; call compact_context after milestones to keep this conversation's living context updated.`;
+      return `No saved conversation context found for ${targetRoot} yet. Start working; call compact_context after milestones to keep this conversation's living context updated.`;
     }
     const target = resolveEntry(entries, query);
     if (!target) {

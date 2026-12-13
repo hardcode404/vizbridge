@@ -66,7 +66,9 @@ async function startIpcServer(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bridge-activity-'));
   const port = await freePort();
   const env = { ...process.env, HOME: dir, USERPROFILE: dir };
-  delete env.BRIDGE_HOST;
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('BRIDGE_')) delete env[k];
+  }
 
   const child = spawn(process.execPath, [
     SERVER_PATH, dir, '--http', String(port), '--token', TOKEN, '--approval-mode', 'turbo'
@@ -310,6 +312,9 @@ test('job-eof closes process stdin, emits stdin-closed activity, and lets script
 test('server runs safely without IPC in stdio mode', { timeout: 20000 }, async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bridge-no-ipc-'));
   const env = { ...process.env, HOME: dir, USERPROFILE: dir };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('BRIDGE_')) delete env[k];
+  }
   const child = spawn(process.execPath, [SERVER_PATH, dir], {
     cwd: dir,
     env,

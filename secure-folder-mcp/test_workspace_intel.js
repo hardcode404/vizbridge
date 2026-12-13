@@ -490,6 +490,7 @@ test('multiple pinned conversations, simultaneous multi-folder access, HTTP PNG 
       assert.equal(favRes.headers['content-type'], 'image/png');
 
       // Verify initialize returns HTTPS /icon.png URL even WITHOUT X-Forwarded-Proto (Tailscale Funnel case)
+      // and issues an Mcp-Session-Id header for Streamable HTTP session isolation
       const initRes = await httpReq(port, `/mcp?token=${oldToken}`, {
         method: 'POST',
         headers: {
@@ -499,13 +500,75 @@ test('multiple pinned conversations, simultaneous multi-folder access, HTTP PNG 
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } })
       });
       assert.equal(initRes.status, 200);
+      const sessA = initRes.headers['mcp-session-id'];
+      assert.ok(sessA && sessA.length >= 8, 'initialize must issue an Mcp-Session-Id header');
+      assert.match(String(initRes.headers['access-control-expose-headers'] || ''), /Mcp-Session-Id/i);
       const initJson = JSON.parse(initRes.text);
       assert.equal(initJson.result.serverInfo.icons[0].src, 'https://demo.tailnet.example/icon.png');
       assert.equal(initJson.result.serverInfo.icons[0].mimeType, 'image/png');
       assert.match(initJson.result.instructions || '', /persistent working memory/i);
 
-      // Verify reading a file in dirB works simultaneously without switching active folder (both absolute path and basename/rel)
+      // Verify second parallel session gets a distinct Mcp-Session-Id and switching folders in Session B
+      // does NOT hijack Session A or global rootDir
+      const initResB = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'initialize', params: { protocolVersion: '2024-11-05' } })
+      });
+      const sessB = initResB.headers['mcp-session-id'];
+      assert.ok(sessB && sessB !== sessA, 'second initialize must issue a distinct Mcp-Session-Id');
+
+      await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessB },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'select_project_folder', arguments: { folder_path: dirB } } })
+      });
+      const wsB = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessB },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'list_workspaces', arguments: {} } })
+      });
+      const wsA = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessA },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 104, method: 'tools/call', params: { name: 'list_workspaces', arguments: {} } })
+      });
+      assert.equal(JSON.parse(JSON.parse(wsB.text).result.content[0].text).activeFolder.toLowerCase(), fs.realpathSync(dirB).toLowerCase());
+      assert.equal(JSON.parse(JSON.parse(wsA.text).result.content[0].text).activeFolder.toLowerCase(), fs.realpathSync(dirA).toLowerCase());
+
+      // Verify strict multi-folder write guard:
+      // 1) Stateless HTTP call (no Mcp-Session-Id) with unprefixed relative path must be rejected instead of polluting dirA
+      fs.mkdirSync(path.join(dirB, 'tools'), { recursive: true });
+      const statelessBadWrite = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 105, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'tools/study.mjs', content: '// test\n' } } })
+      });
+      const statelessBadJson = JSON.parse(statelessBadWrite.text);
+      assert.equal(statelessBadJson.result.isError, true);
+      assert.match(statelessBadJson.result.content[0].text, /Ambiguous write path/i);
+      assert.equal(fs.existsSync(path.join(dirA, 'tools', 'study.mjs')), false, 'must never write stray file into dirA');
+
+      // 2) Even with Session A bound to dirA, writing an unprefixed path whose subdir only exists in dirB is rejected
+      const crossDirBadWrite = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessA },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 106, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'tools/study.mjs', content: '// test\n' } } })
+      });
+      assert.equal(JSON.parse(crossDirBadWrite.text).result.isError, true);
+      assert.equal(fs.existsSync(path.join(dirA, 'tools', 'study.mjs')), false);
+
+      // 3) Explicitly prefixed "<folderBName>/tools/study.mjs" succeeds directly in dirB
       const folderBName = path.basename(dirB);
+      const prefixedWrite = await httpReq(port, `/mcp?token=${oldToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 107, method: 'tools/call', params: { name: 'write_file', arguments: { path: `${folderBName}/tools/study.mjs`, content: '// ok\n' } } })
+      });
+      assert.equal(JSON.parse(prefixedWrite.text).result.isError, false);
+      assert.equal(fs.readFileSync(path.join(dirB, 'tools', 'study.mjs'), 'utf8'), '// ok\n');
+
+      // Verify reading a file in dirB works simultaneously without switching active folder (both absolute path and basename/rel)
       const readByPrefix = await httpReq(port, `/mcp?token=${oldToken}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

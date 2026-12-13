@@ -1164,12 +1164,31 @@ const mcpSessionStorage = new AsyncLocalStorage();
 const conversations = new Map();
 const mcpSessionToConvId = new Map();
 const mcpSessionToFolder = new Map();
+const mcpSessionToPlan = new Map();
 let nextConvSeq = 1;
 let nextStepSeq = 1;
 
 function getCurrentMcpSessionId() {
   const store = mcpSessionStorage.getStore();
   return (store && store.sessionId) || 'default';
+}
+
+function getSessionPlan() {
+  const sid = getCurrentMcpSessionId();
+  if (sid && sid !== 'default' && mcpSessionToPlan.has(sid)) {
+    return mcpSessionToPlan.get(sid);
+  }
+  return currentPlan;
+}
+
+function setSessionPlan(plan) {
+  const next = Array.isArray(plan) ? plan : [];
+  const sid = getCurrentMcpSessionId();
+  if (sid && sid !== 'default') {
+    mcpSessionToPlan.set(sid, next);
+  } else {
+    currentPlan = next;
+  }
 }
 
 function getSessionRootDir() {
@@ -1192,6 +1211,33 @@ function setSessionRootDir(realFolder, { updateGlobal = false } = {}) {
   } else {
     rootDir = realFolder;
   }
+}
+
+function activateFolderForCurrentSession(targetFolder) {
+  if (!targetFolder || String(targetFolder).trim().toLowerCase() === 'all') return getSessionRootDir();
+  let realFolder;
+  try {
+    realFolder = fs.realpathSync(path.resolve(targetFolder));
+  } catch (e) {
+    return getSessionRootDir();
+  }
+  if (!approvedSandboxFolders.has(realFolder.toLowerCase())) {
+    return getSessionRootDir();
+  }
+  const sid = getCurrentMcpSessionId();
+  const hasExplicitSession = Boolean(sid && sid !== 'default');
+  if (hasExplicitSession) {
+    setSessionRootDir(realFolder, { updateGlobal: false });
+    return realFolder;
+  }
+  // Never mutate global rootDir from stateless multi-folder HTTP requests so parallel chats cannot hijack each other
+  if (!httpPort || configuredFolders.length <= 1) {
+    if (realFolder.toLowerCase() !== rootDir.toLowerCase()) {
+      setSessionRootDir(realFolder, { updateGlobal: true });
+      notifyProjectChanged();
+    }
+  }
+  return realFolder;
 }
 
 function getCurrentPublicOrigin() {
@@ -1252,7 +1298,12 @@ function findPinnedConversation(preferredFolder) {
   const normPref = preferredFolder ? String(preferredFolder).toLowerCase() : '';
   const pinnedConvs = pinnedConversationIds
     .map((id) => conversations.get(id))
-    .filter((c) => c && (!normPref || String(c.folder || '').toLowerCase() === normPref));
+    .filter((c) => {
+      if (!c) return false;
+      if (!normPref) return true;
+      const cf = String(c.folder || '').toLowerCase();
+      return cf === 'all' || cf === normPref;
+    });
   if (!pinnedConvs.length) return null;
   pinnedConvs.sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
   return pinnedConvs[0];
@@ -1285,7 +1336,10 @@ function findLatestConversation(preferredFolder) {
   if (pinned) return pinned;
   const all = Array.from(conversations.values());
   const candidates = normPref
-    ? all.filter((c) => String(c.folder || '').toLowerCase() === normPref)
+    ? all.filter((c) => {
+        const cf = String(c.folder || '').toLowerCase();
+        return cf === 'all' || cf === normPref;
+      })
     : all;
   if (!candidates.length) return null;
   candidates.sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
@@ -1315,6 +1369,7 @@ function buildFallbackLivingContext(conv) {
 
 function getOrCreateActiveConversation(explicitConvId, { forceNew = false, title: explicitTitle = '' } = {}) {
   const sessionId = getCurrentMcpSessionId();
+  const sessionRoot = getSessionRootDir();
   if (!forceNew) {
     if (explicitConvId) {
       const matched = findConversationByIdOrAlias(explicitConvId);
@@ -1328,24 +1383,24 @@ function getOrCreateActiveConversation(explicitConvId, { forceNew = false, title
     if (boundId && conversations.has(boundId)) {
       return conversations.get(boundId);
     }
-    const pinnedForFolder = findPinnedConversation(rootDir) || findPinnedConversation(null);
+    const pinnedForFolder = findPinnedConversation(sessionRoot) || findPinnedConversation(null);
     if (pinnedForFolder) {
       mcpSessionToConvId.set(sessionId, pinnedForFolder.id);
       return pinnedForFolder;
     }
     // Reuse the latest conversation for the active folder instead of spawning duplicates on reconnects
-    const latest = findLatestConversation(rootDir);
+    const latest = findLatestConversation(sessionRoot);
     if (latest) {
       mcpSessionToConvId.set(sessionId, latest.id);
       return latest;
     }
   }
   const id = generateConversationId(conversations);
-  const folderName = path.basename(rootDir) || 'Workspace';
+  const folderName = path.basename(sessionRoot) || 'Workspace';
   const conv = {
     id,
     title: String(explicitTitle || '').trim() || `${folderName} Session`,
-    folder: rootDir,
+    folder: sessionRoot,
     createdAt: Date.now(),
     updatedAt: Date.now(),
     steps: [],
@@ -1558,7 +1613,7 @@ function logInfo(msg) {
 // 2. Security Sandbox Validation
 // ==========================================
 
-function validateAndResolve(requestedPath, allowNonExistent = false) {
+function validateAndResolve(requestedPath, allowNonExistent = false, options = {}) {
   if (!requestedPath || typeof requestedPath !== 'string') {
     throw new Error('Path parameter must be a non-empty string.');
   }
@@ -1569,6 +1624,7 @@ function validateAndResolve(requestedPath, allowNonExistent = false) {
 
   const sessionRoot = getSessionRootDir();
   const activeFolders = getActiveFoldersList();
+  const strictMultiFolderWrite = Boolean(options && options.strictMultiFolderWrite);
   let resolved;
 
   if (path.isAbsolute(requestedPath)) {
@@ -1586,6 +1642,45 @@ function validateAndResolve(requestedPath, allowNonExistent = false) {
       const folderByName = activeFolders.find((f) => path.basename(f).toLowerCase() === firstSeg.toLowerCase());
       if (folderByName) {
         prefixMatch = path.resolve(folderByName, restSeg);
+      }
+    }
+
+    if (strictMultiFolderWrite && activeFolders.length > 1 && !prefixMatch) {
+      const sid = getCurrentMcpSessionId();
+      const hasExplicitSession = Boolean(sid && sid !== 'default');
+      const otherFolders = activeFolders.filter((f) => f.toLowerCase() !== sessionRoot.toLowerCase());
+      const otherFileHits = otherFolders.filter((f) => {
+        const cand = path.resolve(f, requestedPath);
+        return isInsideRoot(cand) && fs.existsSync(cand);
+      });
+      const relDir = path.dirname(cleanRel);
+      const hasSubdir = relDir && relDir !== '.';
+      const defaultParentExists = hasSubdir ? fs.existsSync(path.resolve(sessionRoot, relDir)) : true;
+      const otherParentHits = hasSubdir
+        ? otherFolders.filter((f) => {
+            const candDir = path.resolve(f, relDir);
+            return isInsideRoot(candDir) && fs.existsSync(candDir);
+          })
+        : [];
+
+      const shouldBlockStatelessHttp = Boolean(httpPort && !hasExplicitSession);
+      const belongsToOtherFolder = !fs.existsSync(defaultCandidate) && (
+        otherFileHits.length > 0 || (!defaultParentExists && otherParentHits.length > 0)
+      );
+
+      if (shouldBlockStatelessHttp || belongsToOtherFolder) {
+        const allFileHits = activeFolders.filter((f) => {
+          const cand = path.resolve(f, requestedPath);
+          return isInsideRoot(cand) && fs.existsSync(cand);
+        });
+        const suggestedBase = path.basename(
+          otherFileHits[0] || allFileHits[0] || otherParentHits[0] || sessionRoot
+        );
+        const folderNames = activeFolders.map((f) => path.basename(f)).join(', ');
+        throw new Error(
+          `Ambiguous write path "${requestedPath}": ${activeFolders.length} workspace folders are active (${folderNames}). ` +
+          `Prefix the path with "<folderName>/${cleanRel}" (e.g. "${suggestedBase}/${cleanRel}") or use an absolute path so parallel chats never write into the wrong folder.`
+        );
       }
     }
 
@@ -2691,19 +2786,21 @@ const prompts = [
 ];
 
 const contextCompactor = createContextCompactor({
-  getRoot: () => rootDir,
-  getPlan: () => currentPlan,
+  getRoot: () => getSessionRootDir(),
+  getPlan: () => getSessionPlan(),
   getJobs: () => Array.from(backgroundJobs.values()).map(j => j.record),
   getConversation: () => {
     const cid = mcpSessionToConvId.get(getCurrentMcpSessionId());
     if (cid && conversations.has(cid)) return conversations.get(cid);
-    return findLatestConversation(rootDir);
+    return findLatestConversation(getSessionRootDir());
   },
   onCheckpointSaved: (meta) => {
     emitActivity({ kind: 'checkpoint-saved', checkpoint: meta });
   },
   onUsageChanged: (u, convId) => {
-    sendIpc({ type: 'context-usage', usage: u, conversationId: convId || (u && u.conversationId) || '', folder: rootDir });
+    const bound = convId && conversations.get(convId);
+    const boundFolder = bound && bound.folder && String(bound.folder).toLowerCase() !== 'all' ? bound.folder : '';
+    sendIpc({ type: 'context-usage', usage: u, conversationId: convId || (u && u.conversationId) || '', folder: boundFolder || getSessionRootDir() });
   },
   brandTitle,
   budgetTokens: Number.isFinite(contextBudgetFromCli) ? contextBudgetFromCli : undefined
@@ -2778,6 +2875,14 @@ RULES:
   })()}`;
 }
 
+function getCleanChildEnv() {
+  const clean = { ...process.env };
+  for (const key of Object.keys(clean)) {
+    if (key.startsWith('BRIDGE_')) delete clean[key];
+  }
+  return clean;
+}
+
 // ==========================================
 // 4. Tool Execution Handlers
 // ==========================================
@@ -2810,6 +2915,7 @@ async function handleToolCall(name, args) {
       return new Promise((resolve) => {
         const proc = spawn(cmd, {
           cwd: execCwd,
+          env: getCleanChildEnv(),
           shell: shellOpt,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -2991,6 +3097,7 @@ async function handleToolCall(name, args) {
         const activityId = `job-${jobId}`;
         const proc = spawn(cmd, {
           cwd: jobCwd,
+          env: getCleanChildEnv(),
           shell: true,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -3247,7 +3354,7 @@ async function handleToolCall(name, args) {
         }
         return lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4, ' ')} | ${l}`).join('\n');
       } else if (cmd === 'create') {
-        const resolved = validateAndResolve(filePath, true);
+        const resolved = validateAndResolve(filePath, true, { strictMultiFolderWrite: true });
         assertWritable(resolved);
         await gate(ctx, 'write', 'Create file', path.relative(rootDir, resolved), 'creates or overwrites a file');
         let before = null;
@@ -3365,22 +3472,25 @@ async function handleToolCall(name, args) {
     case 'plan_mode':
     case 'manage_plan': {
       const action = args.action;
+      let plan = getSessionPlan();
       if (action === 'set') {
         if (!Array.isArray(args.plan_items)) throw new Error('plan_items must be an array of strings.');
-        currentPlan = args.plan_items.map((item, idx) => ({ id: idx + 1, task: item, completed: false }));
+        plan = args.plan_items.map((item, idx) => ({ id: idx + 1, task: item, completed: false }));
+        setSessionPlan(plan);
         const conv = getOrCreateActiveConversation();
-        emitActivity({ kind: 'plan-updated', conversationId: conv.id, plan: currentPlan });
-        return `Plan initialized with ${currentPlan.length} milestones:\n` + currentPlan.map(p => `[ ] ${p.id}. ${p.task}`).join('\n');
+        emitActivity({ kind: 'plan-updated', conversationId: conv.id, plan });
+        return `Plan initialized with ${plan.length} milestones:\n` + plan.map(p => `[ ] ${p.id}. ${p.task}`).join('\n');
       } else if (action === 'complete_step') {
         const idx = args.step_index;
-        if (!idx || idx < 1 || idx > currentPlan.length) throw new Error(`Invalid step_index: ${idx}`);
-        currentPlan[idx - 1].completed = true;
+        if (!idx || idx < 1 || idx > plan.length) throw new Error(`Invalid step_index: ${idx}`);
+        plan[idx - 1].completed = true;
+        setSessionPlan(plan);
         const conv = getOrCreateActiveConversation();
-        emitActivity({ kind: 'plan-updated', conversationId: conv.id, plan: currentPlan });
-        return `Marked milestone #${idx} as completed.\nCurrent Plan Status:\n` + currentPlan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
+        emitActivity({ kind: 'plan-updated', conversationId: conv.id, plan });
+        return `Marked milestone #${idx} as completed.\nCurrent Plan Status:\n` + plan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
       } else {
-        if (currentPlan.length === 0) return 'No active plan. Use action="set" with plan_items to initialize a plan.';
-        return 'Current Plan Status:\n' + currentPlan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
+        if (plan.length === 0) return 'No active plan. Use action="set" with plan_items to initialize a plan.';
+        return 'Current Plan Status:\n' + plan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
       }
     }
 
@@ -3395,7 +3505,14 @@ async function handleToolCall(name, args) {
           conversation: { id: activeConv.id, title: activeConv.title, folder: activeConv.folder, createdAt: activeConv.createdAt, updatedAt: activeConv.updatedAt }
         });
       }
-      const out = contextCompactor.compact({ ...args, conversation_id: activeConv.id });
+      const compStorageFolder = (activeConv.folder && String(activeConv.folder).toLowerCase() !== 'all')
+        ? activeConv.folder
+        : rootDir;
+      const out = contextCompactor.compact({
+        ...args,
+        conversation_id: activeConv.id,
+        folder: compStorageFolder
+      });
       activeConv.updatedAt = Date.now();
       activeConv.summaryPreview = String(args.summary || '').replace(/\s+/g, ' ').trim().slice(0, 200);
       return out;
@@ -3406,6 +3523,7 @@ async function handleToolCall(name, args) {
       }
       const query = String(args.conversation_id || args.checkpoint_id || '').trim();
       const sessionId = getCurrentMcpSessionId();
+      let sessionRoot = getSessionRootDir();
       const matchEntryInList = (entries, qLower) => entries.find(e =>
         e.id.toLowerCase() === qLower ||
         (e.shortId || '').toLowerCase() === qLower ||
@@ -3419,40 +3537,33 @@ async function handleToolCall(name, args) {
       if (query) {
         // Explicit ID provided by the user: check hydrated conversations first, then context store across allowed folders
         targetConv = findConversationByIdOrAlias(query);
-        if (targetConv && targetConv.folder && targetConv.folder.toLowerCase() !== rootDir.toLowerCase()) {
-          try {
-            const realFolder = fs.realpathSync(path.resolve(targetConv.folder));
-            if (approvedSandboxFolders.has(realFolder.toLowerCase())) {
-              rootDir = realFolder;
-              notifyProjectChanged();
-            }
-          } catch (e) {}
+        let convFolder = sessionRoot;
+        if (targetConv && targetConv.folder) {
+          convFolder = activateFolderForCurrentSession(targetConv.folder);
         }
         const qLower = query.toLowerCase();
-        const curEntries = contextCompactor.listCheckpointEntries(rootDir);
+        const curEntries = contextCompactor.listCheckpointEntries(convFolder);
         let foundEntry = matchEntryInList(curEntries, qLower);
+        let foundFolder = convFolder;
         if (!foundEntry) {
-          for (const folder of configuredFolders) {
+          for (const folder of getActiveFoldersList()) {
             const entries = contextCompactor.listCheckpointEntries(folder);
             const match = matchEntryInList(entries, qLower);
             if (match) {
               foundEntry = match;
-              if (folder.toLowerCase() !== rootDir.toLowerCase()) {
-                rootDir = folder;
-                notifyProjectChanged();
-              }
+              foundFolder = activateFolderForCurrentSession(folder);
               break;
             }
           }
         }
         if (foundEntry) {
-          const resumed = contextCompactor.resume({ conversation_id: foundEntry.id });
+          const resumed = contextCompactor.resume({ conversation_id: foundEntry.id, folder: foundFolder });
           const cid = (targetConv && targetConv.id) || foundEntry.conversationId || foundEntry.shortId || foundEntry.id;
           if (!conversations.has(cid)) {
             conversations.set(cid, {
               id: cid,
               title: foundEntry.title || cid,
-              folder: rootDir,
+              folder: foundFolder,
               createdAt: foundEntry.createdAt || Date.now(),
               updatedAt: Date.now(),
               steps: [],
@@ -3464,23 +3575,23 @@ async function handleToolCall(name, args) {
             });
           }
           const boundConv = conversations.get(cid);
-          if (Array.isArray(boundConv.plan) && boundConv.plan.length) currentPlan = boundConv.plan;
+          if (Array.isArray(boundConv.plan) && boundConv.plan.length) setSessionPlan(boundConv.plan);
           mcpSessionToConvId.set(sessionId, boundConv.id);
           return resumed;
         }
         if (targetConv) {
           mcpSessionToConvId.set(sessionId, targetConv.id);
-          if (Array.isArray(targetConv.plan) && targetConv.plan.length) currentPlan = targetConv.plan;
+          if (Array.isArray(targetConv.plan) && targetConv.plan.length) setSessionPlan(targetConv.plan);
           return `Resuming conversation ${targetConv.id} ("${targetConv.title || targetConv.id}").\n\n${buildFallbackLivingContext(targetConv)}`;
         }
         throw new Error(`Conversation "${query}" not found. Ask the user for a valid Conversation ID or omit conversation_id to continue the latest conversation.`);
       }
 
       // No ID passed -> automatically continue the latest conversation (preferring pinned or active folder, then newest across allowed folders)
-      targetConv = findLatestConversation(rootDir) || findLatestConversation(null);
+      targetConv = findLatestConversation(sessionRoot) || findLatestConversation(null);
       let newestEntry = null;
-      let newestFolder = rootDir;
-      const scanFolders = [rootDir, ...configuredFolders.filter((f) => f.toLowerCase() !== rootDir.toLowerCase())];
+      let newestFolder = sessionRoot;
+      const scanFolders = [sessionRoot, ...configuredFolders.filter((f) => f.toLowerCase() !== sessionRoot.toLowerCase())];
       for (const folder of scanFolders) {
         const entries = contextCompactor.listCheckpointEntries(folder);
         if (entries.length) {
@@ -3497,19 +3608,11 @@ async function handleToolCall(name, args) {
       const usePinned = Boolean(targetConv && isPinnedConversation(targetConv.id));
 
       if (targetConv && (usePinned || targetConvTs >= newestEntryTs)) {
-        if (targetConv.folder && targetConv.folder.toLowerCase() !== rootDir.toLowerCase()) {
-          try {
-            const realFolder = fs.realpathSync(path.resolve(targetConv.folder));
-            if (approvedSandboxFolders.has(realFolder.toLowerCase())) {
-              rootDir = realFolder;
-              notifyProjectChanged();
-            }
-          } catch (e) {}
-        }
+        const targetFolder = targetConv.folder ? activateFolderForCurrentSession(targetConv.folder) : sessionRoot;
         mcpSessionToConvId.set(sessionId, targetConv.id);
-        if (Array.isArray(targetConv.plan) && targetConv.plan.length) currentPlan = targetConv.plan;
+        if (Array.isArray(targetConv.plan) && targetConv.plan.length) setSessionPlan(targetConv.plan);
         const cpKey = targetConv.latestCheckpointId || targetConv.id;
-        const detail = contextCompactor.getCheckpointContent(cpKey, rootDir);
+        const detail = contextCompactor.getCheckpointContent(cpKey, targetFolder);
         if (detail && detail.content) {
           contextCompactor.resetMeter(targetConv.id);
           return `Resuming latest conversation ${targetConv.id} ("${targetConv.title || targetConv.id}"). Continue from "Next steps"; verify current state before editing.\n\n${detail.content}`;
@@ -3519,17 +3622,14 @@ async function handleToolCall(name, args) {
       }
 
       if (newestEntry) {
-        if (newestFolder.toLowerCase() !== rootDir.toLowerCase()) {
-          rootDir = newestFolder;
-          notifyProjectChanged();
-        }
-        const resumed = contextCompactor.resume({ conversation_id: newestEntry.id });
+        const targetFolder = activateFolderForCurrentSession(newestFolder);
+        const resumed = contextCompactor.resume({ conversation_id: newestEntry.id, folder: targetFolder });
         const cid = newestEntry.conversationId || newestEntry.shortId || newestEntry.id;
         if (!conversations.has(cid)) {
           conversations.set(cid, {
             id: cid,
             title: newestEntry.title || cid,
-            folder: rootDir,
+            folder: targetFolder,
             createdAt: newestEntry.createdAt || Date.now(),
             updatedAt: Date.now(),
             steps: [],
@@ -3544,15 +3644,16 @@ async function handleToolCall(name, args) {
         return resumed;
       }
 
-      return `No previous conversation found for ${rootDir} yet. Start working; call compact_context after milestones to keep this conversation's living context updated.`;
+      return `No previous conversation found for ${sessionRoot} yet. Start working; call compact_context after milestones to keep this conversation's living context updated.`;
     }
 
     // --- 8. Core Filesystem Tools ---
     case 'list_workspaces': {
+      const curRoot = getSessionRootDir();
       const activeFolders = getActiveFoldersList();
       return JSON.stringify({
-        defaultCwd: rootDir,
-        activeFolder: rootDir,
+        defaultCwd: curRoot,
+        activeFolder: curRoot,
         activeFolders,
         folders: activeFolders
       }, null, 2);
@@ -3576,15 +3677,13 @@ async function handleToolCall(name, args) {
       const requestedId = typeof args.conversation_id === 'string' ? args.conversation_id.trim() : '';
       const explicitNew = Boolean(args.new_conversation);
       const rawTitle = String(args.title || '').trim();
-      let targetFolder = rootDir;
+      let targetFolder = getSessionRootDir();
       if (args.folder && typeof args.folder === 'string') {
         const realTarget = fs.realpathSync(path.resolve(args.folder));
         if (!approvedSandboxFolders.has(realTarget.toLowerCase())) {
           throw new Error(`Folder "${args.folder}" is not in this instance's allowed workspaces. Add it in ${brandTitle} or call select_project_folder.`);
         }
-        rootDir = realTarget;
-        targetFolder = realTarget;
-        notifyProjectChanged();
+        targetFolder = activateFolderForCurrentSession(realTarget);
       }
       const sessionId = getCurrentMcpSessionId();
 
@@ -3594,7 +3693,7 @@ async function handleToolCall(name, args) {
         if (!conv) {
           // Check context store across configured folders (e.g. legacy CTX-F47A)
           const qLower = requestedId.toLowerCase();
-          for (const folder of [rootDir, ...configuredFolders]) {
+          for (const folder of getActiveFoldersList()) {
             const entries = contextCompactor.listCheckpointEntries(folder);
             const match = entries.find(e =>
               e.id.toLowerCase() === qLower ||
@@ -3602,16 +3701,12 @@ async function handleToolCall(name, args) {
               (e.conversationId || '').toLowerCase() === qLower
             );
             if (match) {
-              if (folder.toLowerCase() !== rootDir.toLowerCase()) {
-                rootDir = folder;
-                targetFolder = folder;
-                notifyProjectChanged();
-              }
+              targetFolder = activateFolderForCurrentSession(folder);
               const cid = match.conversationId || match.shortId || match.id;
               conv = {
                 id: cid,
                 title: match.title || rawTitle || cid,
-                folder: rootDir,
+                folder: targetFolder,
                 createdAt: match.createdAt || Date.now(),
                 updatedAt: Date.now(),
                 steps: [],
@@ -3629,34 +3724,32 @@ async function handleToolCall(name, args) {
         if (!conv) {
           throw new Error(`Conversation "${requestedId}" not found. Ask the user for a valid Conversation ID, omit conversation_id to continue the latest conversation, or pass new_conversation=true to start a fresh one.`);
         }
-        if (conv.folder && conv.folder.toLowerCase() !== rootDir.toLowerCase()) {
-          try {
-            const realFolder = fs.realpathSync(path.resolve(conv.folder));
-            if (approvedSandboxFolders.has(realFolder.toLowerCase())) {
-              rootDir = realFolder;
-              notifyProjectChanged();
-            }
-          } catch (e) {}
+        if (conv.folder) {
+          targetFolder = activateFolderForCurrentSession(conv.folder);
         }
         if (rawTitle && isGenericConversationTitle(conv.title)) {
           conv.title = rawTitle;
         }
         conv.updatedAt = Date.now();
         mcpSessionToConvId.set(sessionId, conv.id);
-        if (Array.isArray(conv.plan) && conv.plan.length) currentPlan = conv.plan;
+        if (Array.isArray(conv.plan) && conv.plan.length) setSessionPlan(conv.plan);
         emitActivity({
           kind: 'conversation-start',
           conversation: { id: conv.id, title: conv.title, folder: conv.folder, createdAt: conv.createdAt, updatedAt: conv.updatedAt }
         });
-        const detail = contextCompactor.getCheckpointContent(conv.latestCheckpointId || conv.id, rootDir);
+        const detailFolder = (conv.folder && String(conv.folder).toLowerCase() !== 'all') ? conv.folder : (targetFolder || rootDir);
+        const detail = contextCompactor.getCheckpointContent(conv.latestCheckpointId || conv.id, detailFolder);
         const contextBody = (detail && detail.content) ? detail.content : buildFallbackLivingContext(conv);
         return `Attached to conversation ${conv.id} ("${conv.title}").\n\n${contextBody}`;
       }
 
       // 2. Explicit new_conversation=true -> create a brand-new permanent conversation with unique CONV-XXXX ID
       if (explicitNew) {
-        currentPlan = [];
+        setSessionPlan([]);
         const conv = getOrCreateActiveConversation(null, { forceNew: true, title: rawTitle });
+        if (targetFolder && conv.folder !== targetFolder) {
+          conv.folder = targetFolder;
+        }
         return JSON.stringify({
           conversation_id: conv.id,
           title: conv.title,
@@ -3727,21 +3820,18 @@ async function handleToolCall(name, args) {
       const hasExplicitSession = Boolean(sid && sid !== 'default');
       if (hasExplicitSession) {
         setSessionRootDir(realTarget, { updateGlobal: false });
-      } else if (!wasAlreadyApproved || configuredFolders.length <= 1) {
+        setSessionPlan([]);
+      } else if (!httpPort || !wasAlreadyApproved || configuredFolders.length <= 1) {
         setSessionRootDir(realTarget, { updateGlobal: true });
         notifyProjectChanged();
-      } else {
-        // Multi-folder stateless client: update default CWD but advise explicit cwd/folder usage
-        setSessionRootDir(realTarget, { updateGlobal: true });
-        notifyProjectChanged();
+        setSessionPlan([]);
       }
-      currentPlan = [];
       logInfo(`Switched project to: ${realTarget}${hasExplicitSession ? ` (session ${sid.slice(0, 8)})` : ''}`);
       const activeCustom = getActiveCustomInstructionsText(realTarget);
       const multiTip = configuredFolders.length > 1
-        ? `\nTip: All ${configuredFolders.length} attached folders stay active simultaneously — prefer passing "<folderName>/<path>" and cwd="${path.basename(realTarget)}" instead of switching global CWD when working across multiple chats.`
+        ? `\nTip: All ${configuredFolders.length} attached folders stay active simultaneously — ALWAYS prefix file paths with "${path.basename(realTarget)}/<path>" (or absolute paths) and pass cwd="${path.basename(realTarget)}" so parallel chats never collide.`
         : '';
-      return `✓ Project folder successfully set to: "${realTarget}".\n${brandTitle} is now active in this folder.${multiTip}${activeCustom ? `\n\nACTIVE CUSTOM INSTRUCTIONS FOR THIS WORKSPACE:\n${activeCustom}` : ''}`;
+      return `✓ Project folder ready: "${realTarget}".\n${brandTitle} is active in this folder.${multiTip}${activeCustom ? `\n\nACTIVE CUSTOM INSTRUCTIONS FOR THIS WORKSPACE:\n${activeCustom}` : ''}`;
     }
 
     case 'get_current_project': {
@@ -3922,7 +4012,7 @@ async function handleToolCall(name, args) {
       if (isReadOnly) throw new Error('Server running in read-only mode.');
       const filePath = args.file_path || args.path;
       if (!filePath) throw new Error('file_path or path parameter is required.');
-      const resolved = validateAndResolve(filePath, true);
+      const resolved = validateAndResolve(filePath, true, { strictMultiFolderWrite: true });
       assertWritable(resolved);
 
       await gate(ctx, 'write', 'Write file', path.relative(rootDir, resolved), 'creates or overwrites a file (undo with revert_file)');
@@ -3963,7 +4053,7 @@ async function handleToolCall(name, args) {
         if (!filePath) throw new Error(`files[${idx}] is missing a path. Nothing was written.`);
         let resolved;
         try {
-          resolved = validateAndResolve(filePath, true);
+          resolved = validateAndResolve(filePath, true, { strictMultiFolderWrite: true });
           assertWritable(resolved);
           if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) throw new Error('is a directory');
         } catch (err) {
@@ -4136,7 +4226,7 @@ async function handleToolCall(name, args) {
       const targetPaths = Array.isArray(args.paths) ? args.paths.filter((p) => typeof p === 'string' && p.trim()) : [];
       let diagDir = resolveWorkingDir(args.folder || args.cwd);
       const runDiagCmd = (cmd, cmdArgs, cwd = diagDir) => new Promise((resolve) => {
-        const proc = spawn(cmd, cmdArgs, { cwd, shell: true, windowsHide: true, timeout: 18000 });
+        const proc = spawn(cmd, cmdArgs, { cwd, env: getCleanChildEnv(), shell: true, windowsHide: true, timeout: 18000 });
         let out = '';
         let err = '';
         proc.stdout?.on('data', (d) => { if (out.length < 16000) out += d.toString('utf8'); });
@@ -4465,8 +4555,9 @@ function startHttpServer(port) {
     }
 
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -4721,6 +4812,18 @@ function startHttpServer(port) {
       return;
     }
 
+    if (req.method === 'DELETE' && (url.pathname === '/mcp' || url.pathname === '/')) {
+      const delSid = String(req.headers['mcp-session-id'] || url.searchParams.get('sessionId') || '').trim();
+      if (delSid) {
+        mcpSessionToFolder.delete(delSid);
+        mcpSessionToConvId.delete(delSid);
+        mcpSessionToPlan.delete(delSid);
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     if (req.method === 'POST' && (url.pathname === '/mcp' || url.pathname === '/' || url.pathname === '/messages' || url.pathname === '/message')) {
       let body = '';
       req.on('data', chunk => {
@@ -4746,8 +4849,14 @@ function startHttpServer(port) {
           return;
         }
 
-        const sessionId = url.searchParams.get('sessionId') || req.headers['mcp-session-id'];
+        let sessionId = url.searchParams.get('sessionId') || req.headers['mcp-session-id'];
+        if (Array.isArray(sessionId)) sessionId = sessionId[0];
+        sessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
         const isLegacySseSession = Boolean(sessionId && sseSessions.has(sessionId));
+        if (!sessionId && !isLegacySseSession && msg && msg.method === 'initialize') {
+          sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+        }
+        const sessionHeaders = (!isLegacySseSession && sessionId) ? { 'Mcp-Session-Id': sessionId } : {};
 
         // Streamable HTTP: for tool calls from clients that accept SSE (e.g. Gemini),
         // answer the POST with an event stream and send keepalive comments while the
@@ -4777,7 +4886,8 @@ function startHttpServer(port) {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache, no-transform',
             'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no'
+            'X-Accel-Buffering': 'no',
+            ...sessionHeaders
           });
           // Flush Cloudflare's proxy buffer so keepalives reach the client.
           res.write(`: ${' '.repeat(2048)}\n\n`);
@@ -4819,10 +4929,10 @@ function startHttpServer(port) {
 
         if (response) {
           if (isLegacySseSession) sendToSse(sessionId, response);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.writeHead(200, { 'Content-Type': 'application/json', ...sessionHeaders });
           res.end(JSON.stringify(response));
         } else {
-          res.writeHead(204);
+          res.writeHead(204, sessionHeaders);
           res.end();
         }
       });

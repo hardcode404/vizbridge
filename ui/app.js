@@ -102,6 +102,7 @@ function escapeHtml(str) {
 
 function folderLabel(p) {
   if (!p) return 'Workspace';
+  if (String(p).trim().toLowerCase() === 'all') return 'All Folders';
   const parts = String(p).split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || p;
 }
@@ -295,7 +296,11 @@ async function copyMcpUrl(inst) {
 
 function countItemsForFolder(inst, folderPath) {
   const lower = String(folderPath || '').toLowerCase();
-  const convs = (Array.isArray(inst.conversations) ? inst.conversations : []).filter((c) => !lower || (c.folder || '').toLowerCase() === lower);
+  const convs = (Array.isArray(inst.conversations) ? inst.conversations : []).filter((c) => {
+    if (!lower) return true;
+    const cf = String(c.folder || '').toLowerCase();
+    return cf === 'all' || cf === lower;
+  });
   return convs.length;
 }
 
@@ -815,7 +820,7 @@ function syncIntelBulkBar() {
   el('btnBulkDeleteIntel').disabled = state.selectedInstructions.size === 0;
 
   const inst = getSelectedInstance();
-  const instrCount = (inst && Array.isArray(inst.customInstructions) ? inst.customInstructions.length : 0);
+  const instrCount = getFilteredInstanceInstructions(inst).length;
   const visibleTotal = instrCount + (state.intelCache.rules || []).length + (state.intelCache.skills || []).length;
   const selAllBtn = el('btnSelectAllIntel');
   if (selAllBtn) {
@@ -874,7 +879,8 @@ function getFilteredConversationsAndCheckpoints(inst) {
   const pinnedSet = getPinnedIdsSet(inst);
   const convs = allConvs
     .filter((c) => {
-      if (state.folderFilter !== 'all' && (c.folder || '').toLowerCase() !== state.folderFilter.toLowerCase()) return false;
+      const cf = String(c.folder || '').toLowerCase();
+      if (state.folderFilter !== 'all' && cf !== 'all' && cf !== state.folderFilter.toLowerCase()) return false;
       if (!q) return true;
       const legacyMatch = Array.isArray(c.legacyIds) && c.legacyIds.some((lid) => String(lid || '').toLowerCase().includes(q));
       return legacyMatch || [c.title, c.id, c.latestShortId, c.latestCheckpointId, c.summaryPreview, c.folder].some((v) => String(v || '').toLowerCase().includes(q));
@@ -1107,9 +1113,12 @@ async function ensureLatestStepExpanded(instId, conv) {
 }
 
 async function openConversationPreview(inst, conv, subTab = 'md') {
-  let md = `# ${conv.title || conv.id}\n\n- **Conversation ID:** \`${conv.id}\`\n- **Workspace:** \`${conv.folder || inst.projectDir}\`\n- **Updated:** ${formatTime(conv.updatedAt || conv.createdAt)}\n`;
+  const isAllScope = String(conv.folder || '').toLowerCase() === 'all';
+  const storageFolder = (!isAllScope && conv.folder) ? conv.folder : inst.projectDir;
+  const workspaceDisplay = isAllScope ? 'All Folders' : storageFolder;
+  let md = `# ${conv.title || conv.id}\n\n- **Conversation ID:** \`${conv.id}\`\n- **Workspace:** \`${workspaceDisplay}\`\n- **Updated:** ${formatTime(conv.updatedAt || conv.createdAt)}\n`;
   const cpKey = conv.latestCheckpointId || conv.id;
-  const detail = await window.bridgeApi.getCheckpointDetail(conv.folder || inst.projectDir, cpKey);
+  const detail = await window.bridgeApi.getCheckpointDetail(storageFolder, cpKey);
   if (detail && detail.content) {
     md = detail.content;
   } else if (Array.isArray(conv.steps) && conv.steps.length) {
@@ -1122,7 +1131,7 @@ async function openConversationPreview(inst, conv, subTab = 'md') {
     kind: 'conv',
     id: conv.id,
     instId: inst.id,
-    folder: conv.folder || inst.projectDir,
+    folder: storageFolder,
     data: conv,
     markdown: md
   };
@@ -1478,7 +1487,7 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
       <button id="btnRFootEditRule" class="btn btn-primary btn-sm">Edit Rule</button>
     `;
     footer.querySelector('#btnRFootOpenVsc').onclick = () => window.bridgeApi.openVscode(r.filePath);
-    footer.querySelector('#btnRFootEditRule').onclick = () => openRuleEditorModal(r.name, r.content);
+    footer.querySelector('#btnRFootEditRule').onclick = () => openRuleEditorModal(r.name, r.content, r.projectFolder || '');
   } else if (p.kind === 'skill') {
     const sk = p.data;
     badges.innerHTML = `<span class="scope-tag ${sk.scope === 'project' ? 'project' : ''}">${escapeHtml(sk.scope)} skill</span>`;
@@ -1508,6 +1517,16 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
 // ==========================================
 // TAB 2: PROJECT RULES & PC/PROJECT SKILLS
 // ==========================================
+function getFilteredInstanceInstructions(inst) {
+  const all = inst && Array.isArray(inst.customInstructions) ? inst.customInstructions : [];
+  if (state.folderFilter === 'all') return all;
+  const target = String(state.folderFilter || '').toLowerCase();
+  return all.filter((item) => {
+    const tf = String(item.targetFolder || 'all').trim().toLowerCase();
+    return !tf || tf === 'all' || tf === target;
+  });
+}
+
 function openInstInstructionModal(inst, item = null) {
   state.instInstrEditId = item ? item.id : null;
   el('instInstrModalTitle').textContent = item ? 'Edit Instance Instruction' : 'Add Instance Instruction';
@@ -1515,17 +1534,21 @@ function openInstInstructionModal(inst, item = null) {
   el('instInstrContent').value = item ? (item.content || '') : '';
   el('instInstrEnabled').checked = item ? item.enabled !== false : true;
   const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
-  const currentTarget = item ? (item.targetFolder || 'all') : 'all';
+  const currentTarget = item
+    ? (item.targetFolder || 'all')
+    : (state.folderFilter && state.folderFilter !== 'all' ? state.folderFilter : 'all');
   el('instInstrFolder').innerHTML =
     `<option value="all" ${currentTarget === 'all' ? 'selected' : ''}>All Folders in this Instance</option>` +
     folders.map((f) => `<option value="${escapeHtml(f)}" ${currentTarget.toLowerCase() === f.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
+  el('instInstrFolder').value = currentTarget;
   el('instInstructionModal').classList.remove('hidden');
   setTimeout(() => el('instInstrTitle').focus(), 20);
 }
 
 function renderIntelTab() {
   const inst = getSelectedInstance();
-  const customInstrs = inst && Array.isArray(inst.customInstructions) ? inst.customInstructions : [];
+  const customInstrs = getFilteredInstanceInstructions(inst);
+  const totalInstrs = inst && Array.isArray(inst.customInstructions) ? inst.customInstructions.length : 0;
   const rules = state.intelCache.rules || [];
   const skills = state.intelCache.skills || [];
   const disabledRules = new Set((state.settings.disabledRules || []).map((s) => String(s || '').toLowerCase()));
@@ -1536,12 +1559,16 @@ function renderIntelTab() {
   if (instrList) {
     instrList.innerHTML = '';
     if (!customInstrs.length) {
-      instrList.innerHTML = `<div class="empty-inline">No instance system instructions yet. Click <strong>+ Add Instruction</strong> to target all folders or specific folders in this instance.</div>`;
+      instrList.innerHTML = totalInstrs > 0 && state.folderFilter !== 'all'
+        ? `<div class="empty-inline">No system instructions scoped to <strong>${escapeHtml(folderLabel(state.folderFilter))}</strong> (or All Folders). Click <strong>+ Add Instruction</strong> to add one for this folder.</div>`
+        : `<div class="empty-inline">No instance system instructions yet. Click <strong>+ Add Instruction</strong> to target all folders or specific folders in this instance.</div>`;
     } else {
       for (const item of customInstrs) {
         const isAll = !item.targetFolder || item.targetFolder === 'all';
         const scopeLabel = isAll ? 'All Folders' : folderLabel(item.targetFolder);
-        const matchesActive = isAll || (inst && inst.projectDir.toLowerCase() === String(item.targetFolder).toLowerCase());
+        const matchesActive = state.folderFilter === 'all'
+          ? true
+          : (isAll || String(state.folderFilter || '').toLowerCase() === String(item.targetFolder).toLowerCase());
         const isChecked = state.selectedInstructions.has(item.id);
         const card = document.createElement('article');
         card.className = `intel-card${state.rightPreview && state.rightPreview.kind === 'inst-instruction' && state.rightPreview.id === item.id ? ' selected-preview' : ''}`;
@@ -1613,6 +1640,7 @@ function renderIntelTab() {
       const ruleKey = String(r.filePath || '').toLowerCase();
       const isDisabled = disabledRules.has(ruleKey);
       const isChecked = state.selectedRules.has(ruleKey);
+      const showRuleFolderTag = state.folderFilter === 'all' && r.projectFolder;
       const card = document.createElement('article');
       card.className = `intel-card${state.rightPreview && state.rightPreview.kind === 'rule' && state.rightPreview.id === r.filePath ? ' selected-preview' : ''}`;
       card.style.opacity = isDisabled ? '0.62' : '1';
@@ -1623,6 +1651,7 @@ function renderIntelTab() {
             <div class="card-main-col">
               <div class="card-title-line">
                 <span class="scope-tag ${isDisabled ? '' : 'project'}">${isDisabled ? 'Disabled' : 'Auto-Loaded'}</span>
+                ${showRuleFolderTag ? `<span class="folder-tag" title="${escapeHtml(r.projectFolder)}">${escapeHtml(folderLabel(r.projectFolder))}</span>` : ''}
                 <strong>${escapeHtml(r.name)}</strong>
                 <span class="muted" style="font-size:11px;">${Math.round((r.size || 0) / 1024 * 10) / 10} KB</span>
               </div>
@@ -1662,7 +1691,7 @@ function renderIntelTab() {
         showToast(isDisabled ? `Enabled ${r.name}` : `Disabled ${r.name}`, 'info');
       };
       card.querySelector('.btn-rule-preview').onclick = (e) => { e.stopPropagation(); openRulePreview(r); };
-      card.querySelector('.btn-rule-edit').onclick = (e) => { e.stopPropagation(); openRuleEditorModal(r.name, r.content); };
+      card.querySelector('.btn-rule-edit').onclick = (e) => { e.stopPropagation(); openRuleEditorModal(r.name, r.content, r.projectFolder || ''); };
       rulesList.appendChild(card);
     }
   }
@@ -1746,7 +1775,23 @@ function renderIntelTab() {
   syncIntelBulkBar();
 }
 
-function openRuleEditorModal(fileName = 'AGENTS.md', content = '') {
+function openRuleEditorModal(fileName = 'AGENTS.md', content = '', targetFolder = '') {
+  const inst = getSelectedInstance();
+  const folders = inst && Array.isArray(inst.folders) && inst.folders.length
+    ? inst.folders
+    : (inst && inst.projectDir ? [inst.projectDir] : []);
+  const viewedFolder = inst ? getViewedFolderPath(inst) : '';
+  const preferredFolder = folders.find((f) => f.toLowerCase() === String(targetFolder || viewedFolder || '').toLowerCase())
+    || targetFolder
+    || viewedFolder
+    || '';
+  const folderSel = el('ruleFolderSelect');
+  if (folderSel) {
+    folderSel.innerHTML = folders.map((f) =>
+      `<option value="${escapeHtml(f)}" ${f.toLowerCase() === preferredFolder.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`
+    ).join('');
+    if (preferredFolder) folderSel.value = preferredFolder;
+  }
   el('ruleFileSelect').value = ['AGENTS.md', '.vizbridgerules', 'CLAUDE.md', '.cursorrules'].includes(fileName) ? fileName : 'AGENTS.md';
   el('ruleContentInput').value = content || '';
   el('ruleEditorModal').classList.remove('hidden');
@@ -2121,9 +2166,12 @@ function openConvModal(mode, inst, conv = null) {
   else {
     folderRow.classList.remove('hidden');
     const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
-    const viewedFolder = getViewedFolderPath(inst);
-    const preferredFolder = folders.find((f) => f.toLowerCase() === String(viewedFolder || '').toLowerCase()) || inst.projectDir;
-    el('convFolderSelect').innerHTML = folders.map((f) => `<option value="${escapeHtml(f)}" ${f.toLowerCase() === preferredFolder.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
+    const preferredFolder = state.folderFilter === 'all'
+      ? 'all'
+      : (folders.find((f) => f.toLowerCase() === String(state.folderFilter || '').toLowerCase()) || inst.projectDir);
+    el('convFolderSelect').innerHTML =
+      `<option value="all" ${preferredFolder === 'all' ? 'selected' : ''}>All Folders (Multi-Folder)</option>` +
+      folders.map((f) => `<option value="${escapeHtml(f)}" ${f.toLowerCase() === preferredFolder.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
     el('convFolderSelect').value = preferredFolder;
   }
   el('convModal').classList.remove('hidden');
@@ -2436,7 +2484,7 @@ el('btnSelectIntelMode').onclick = () => {
 };
 el('btnSelectAllIntel').onclick = () => {
   const inst = getSelectedInstance();
-  const instrs = inst && Array.isArray(inst.customInstructions) ? inst.customInstructions : [];
+  const instrs = getFilteredInstanceInstructions(inst);
   const rules = state.intelCache.rules || [];
   const skills = state.intelCache.skills || [];
   const visibleTotal = instrs.length + rules.length + skills.length;
@@ -2544,19 +2592,23 @@ el('btnSaveInstInstr').onclick = async () => {
 // Rules & Skills
 el('btnRefreshIntel').onclick = () => { const i = getSelectedInstance(); if (i) { refreshIntelForCurrentFilter(i); showToast('Refreshed rules & skills', 'info'); } };
 el('btnEditRules').onclick = () => {
-  const existing = (state.intelCache.rules || [])[0];
-  openRuleEditorModal(existing ? existing.name : 'AGENTS.md', existing ? existing.content : '');
+  const inst = getSelectedInstance();
+  const targetFolder = inst ? getViewedFolderPath(inst) : '';
+  const rules = state.intelCache.rules || [];
+  const existing = rules.find((r) => String(r.projectFolder || '').toLowerCase() === String(targetFolder || '').toLowerCase()) || null;
+  openRuleEditorModal(existing ? existing.name : 'AGENTS.md', existing ? existing.content : '', targetFolder);
 };
 el('btnCancelRuleModal').onclick = () => el('ruleEditorModal').classList.add('hidden');
 el('btnSaveRuleModal').onclick = async () => {
   const inst = getSelectedInstance();
   if (!inst) return;
+  const targetFolder = (el('ruleFolderSelect') && el('ruleFolderSelect').value) || getViewedFolderPath(inst);
   const fileName = el('ruleFileSelect').value;
   const content = el('ruleContentInput').value;
-  await window.bridgeApi.saveRuleFile(inst.projectDir, fileName, content);
+  await window.bridgeApi.saveRuleFile(targetFolder, fileName, content);
   el('ruleEditorModal').classList.add('hidden');
   await refreshIntelForCurrentFilter(inst);
-  showToast(`Saved ${fileName} (auto-loaded by MCP)`);
+  showToast(`Saved ${fileName} in ${folderLabel(targetFolder)} (auto-loaded by MCP)`);
 };
 
 el('btnToggleLegacyHistory').onclick = () => {

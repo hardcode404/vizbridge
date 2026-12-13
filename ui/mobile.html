@@ -728,6 +728,7 @@
 
     function folderLabel(p) {
       const clean = String(p || '').replace(/[\\/]+$/, '');
+      if (clean.toLowerCase() === 'all') return 'All Folders';
       const parts = clean.split(/[\\/]/);
       return parts[parts.length - 1] || clean || 'Workspace';
     }
@@ -1136,7 +1137,8 @@
       const filteredConvs = allConvs
         .filter((c) => {
           if (state.chatFolderFilter === 'all') return true;
-          return String(c.folder || inst.projectDir || '').toLowerCase() === state.chatFolderFilter.toLowerCase();
+          const cf = String(c.folder || inst.projectDir || '').toLowerCase();
+          return cf === 'all' || cf === state.chatFolderFilter.toLowerCase();
         })
         .sort((a, b) => {
           const aPin = pinnedSet.has(a.id) ? 1 : 0;
@@ -1155,7 +1157,10 @@
           <select id="mChatFolderSelect" class="select-input">
             <option value="all" ${state.chatFolderFilter === 'all' ? 'selected' : ''}>All Folders (${allConvs.length})</option>
             ${folders.map((f) => {
-              const count = allConvs.filter((c) => String(c.folder || inst.projectDir || '').toLowerCase() === f.toLowerCase()).length;
+              const count = allConvs.filter((c) => {
+                const cf = String(c.folder || inst.projectDir || '').toLowerCase();
+                return cf === 'all' || cf === f.toLowerCase();
+              }).length;
               const sel = state.chatFolderFilter !== 'all' && state.chatFolderFilter.toLowerCase() === f.toLowerCase();
               return `<option value="${esc(f)}" ${sel ? 'selected' : ''}>${esc(folderLabel(f))} (${count})</option>`;
             }).join('')}

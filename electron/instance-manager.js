@@ -1812,8 +1812,11 @@ class InstanceManager extends EventEmitter {
     );
     const bundledCheckpoints = [];
     for (const cp of linked) {
-      const comp = this._getCompactorFor(cp.folder || conv.folder || inst.config.projectDir);
-      const full = comp.getCheckpointContent(cp.id, cp.folder || conv.folder || inst.config.projectDir);
+      const cpFolder = cp.folder && String(cp.folder).toLowerCase() !== 'all' ? cp.folder : '';
+      const convFolder = conv.folder && String(conv.folder).toLowerCase() !== 'all' ? conv.folder : '';
+      const resolvedCpDir = cpFolder || convFolder || inst.config.projectDir;
+      const comp = this._getCompactorFor(resolvedCpDir);
+      const full = comp.getCheckpointContent(cp.id, resolvedCpDir);
       if (full) bundledCheckpoints.push(full);
     }
     const latest = bundledCheckpoints[0] || linked[0] || null;
@@ -2107,7 +2110,12 @@ class InstanceManager extends EventEmitter {
     const inst = this.instances.get(id);
     if (!inst) throw new Error('Instance not found');
     const cleanTitle = String(title || '').trim() || `Conversation ${inst.conversations.size + 1}`;
-    const targetFolder = folder ? path.resolve(String(folder)) : inst.config.projectDir;
+    const rawFolder = String(folder || '').trim();
+    const targetFolder = !rawFolder
+      ? inst.config.projectDir
+      : rawFolder.toLowerCase() === 'all'
+        ? 'all'
+        : path.resolve(rawFolder);
     const convId = generateConversationId(inst.conversations);
     const now = Date.now();
     const conv = {
@@ -2160,7 +2168,7 @@ class InstanceManager extends EventEmitter {
     if (!keys.length) return 0;
     const folders = Array.from(new Set(
       [
-        conv.folder,
+        conv.folder && String(conv.folder).toLowerCase() !== 'all' ? conv.folder : '',
         inst.config.projectDir,
         ...(Array.isArray(inst.config.folders) ? inst.config.folders : [])
       ].filter(Boolean).map((f) => path.resolve(String(f)))
@@ -2218,8 +2226,9 @@ class InstanceManager extends EventEmitter {
     if (!targetInst) throw new Error('Target instance not found.');
 
     const archived = this.archivedConversations[idx];
+    const isAllScope = String(archived.folder || '').toLowerCase() === 'all';
     let targetFolder = targetInst.config.projectDir;
-    if (archived.folder && fs.existsSync(archived.folder)) {
+    if (!isAllScope && archived.folder && fs.existsSync(archived.folder)) {
       const resolvedFolder = path.resolve(archived.folder);
       const alreadyAttached = targetInst.config.folders.some((f) => f.toLowerCase() === resolvedFolder.toLowerCase());
       if (alreadyAttached) {
@@ -2235,16 +2244,17 @@ class InstanceManager extends EventEmitter {
       convId = generateConversationId(targetInst.conversations);
     }
 
-    const comp = this._getCompactorFor(targetFolder);
+    const storageFolder = targetFolder;
+    const comp = this._getCompactorFor(storageFolder);
     let latestCp = null;
     if (Array.isArray(archived.checkpoints)) {
       for (const cp of archived.checkpoints) {
-        const imported = comp.importCheckpoint({ ...cp, conversationId: convId, folder: targetFolder }, targetFolder);
+        const imported = comp.importCheckpoint({ ...cp, conversationId: convId, folder: storageFolder }, storageFolder);
         if (imported && (!latestCp || (imported.createdAt || 0) >= (latestCp.createdAt || 0))) {
           latestCp = imported;
         }
       }
-      this._invalidateCheckpointCache(targetFolder);
+      this._invalidateCheckpointCache(storageFolder);
     }
 
     if (Array.isArray(archived.stepSnapshots)) {
@@ -2257,7 +2267,7 @@ class InstanceManager extends EventEmitter {
     const restoredConv = {
       id: convId,
       title: archived.title || convId,
-      folder: targetFolder,
+      folder: isAllScope ? 'all' : targetFolder,
       createdAt: archived.createdAt || Date.now(),
       updatedAt: Date.now(),
       steps: Array.isArray(archived.steps) ? archived.steps : [],
@@ -2557,7 +2567,7 @@ class InstanceManager extends EventEmitter {
       const step = Array.isArray(conv.steps) ? conv.steps.find((s) => s.id === stepId) : null;
       if (!step) continue;
       const relPath = step.relPath || step.path;
-      const baseDir = conv.folder || inst.config.projectDir;
+      const baseDir = (conv.folder && String(conv.folder).toLowerCase() !== 'all') ? conv.folder : inst.config.projectDir;
       if (!relPath || !baseDir) break;
       const absPath = step.absPath || path.resolve(baseDir, relPath);
 
