@@ -208,6 +208,25 @@ test('LAN Control server enforces scrypt password auth, 30-day persistent cookie
     assert.equal(modeRes.status, 200);
     assert.equal(manager.getInstance(inst.id).approvalMode, 'review');
 
+    // Rename instance via LAN API (rejects blank name, persists valid name)
+    const badRenameRes = await httpRequest(port, `/api/instances/${inst.id}/rename`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '   ' })
+    });
+    assert.equal(badRenameRes.status, 400);
+    assert.equal(badRenameRes.json.ok, false);
+
+    const renameRes = await httpRequest(port, `/api/instances/${inst.id}/rename`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'LanTarget Renamed' })
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal(renameRes.json.ok, true);
+    assert.equal(renameRes.json.instance.name, 'LanTarget Renamed');
+    assert.equal(manager.getInstance(inst.id).name, 'LanTarget Renamed');
+
     // Clear exited commands via LAN API (supports optional folder scope and keeps running commands)
     const projDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vizbridge-lan-proj2-'));
     try {

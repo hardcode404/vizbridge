@@ -390,3 +390,58 @@ test('InstanceManager filters clearExitedCommands by folder and reconciles stale
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('InstanceManager supports multi-folder addInstance (blank & custom name) and renameInstance', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-create-rename-home-'));
+  const folder1 = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-first-folder-'));
+  const folder2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-second-folder-'));
+
+  try {
+    const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
+
+    // 1. Blank name falls back to first attached folder's basename and deduplicates folders
+    const instDefault = await manager.addInstance({
+      name: '   ',
+      folders: [folder1, folder2, folder1],
+      autoStart: false
+    });
+    assert.equal(instDefault.name, path.basename(folder1));
+    assert.equal(instDefault.projectDir, path.resolve(folder1));
+    assert.deepEqual(instDefault.folders, [path.resolve(folder1), path.resolve(folder2)]);
+
+    // 2. Custom name is trimmed and both folders are attached in order
+    const instCustom = await manager.addInstance({
+      name: '  Game Studio Suite  ',
+      folders: [folder2, folder1],
+      autoStart: false
+    });
+    assert.equal(instCustom.name, 'Game Studio Suite');
+    assert.equal(instCustom.projectDir, path.resolve(folder2));
+    assert.deepEqual(instCustom.folders, [path.resolve(folder2), path.resolve(folder1)]);
+
+    // 3. Rejects creating an instance with no folders
+    await assert.rejects(
+      () => manager.addInstance({ name: 'NoFolder', folders: [], autoStart: false }),
+      /at least one existing folder/i
+    );
+
+    // 4. renameInstance updates name, rejects empty names, and persists across restart
+    const renamed = manager.renameInstance(instDefault.id, '  Renamed Workspace  ');
+    assert.equal(renamed.name, 'Renamed Workspace');
+    assert.equal(manager.getInstance(instDefault.id).name, 'Renamed Workspace');
+    assert.throws(() => manager.renameInstance(instDefault.id, '   '), /cannot be empty/i);
+    assert.equal(manager.renameInstance('non-existent-id', 'X'), null);
+
+    await manager.shutdown();
+
+    const reloaded = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const reloadedDefault = reloaded.getInstance(instDefault.id);
+    assert.equal(reloadedDefault.name, 'Renamed Workspace');
+    assert.deepEqual(reloadedDefault.folders, [path.resolve(folder1), path.resolve(folder2)]);
+    await reloaded.shutdown();
+  } finally {
+    fs.rmSync(folder1, { recursive: true, force: true });
+    fs.rmSync(folder2, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

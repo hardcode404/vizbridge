@@ -116,7 +116,7 @@
           </p>
           <button id="btnEmptyAdd" class="btn btn-primary btn-lg">
             <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"></path></svg>
-            <span>Select Project Folder</span>
+            <span>New Instance</span>
           </button>
         </div>
       </div>
@@ -186,6 +186,9 @@
               <div class="ws-title-group">
                 <div class="title-line">
                   <h1 id="viewName">Workspace</h1>
+                  <button id="btnRenameInstance" class="icon-btn-xs" title="Rename Instance" aria-label="Rename Instance">
+                    <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+                  </button>
                   <div id="statusCluster" class="status-cluster">
                     <span id="statusClusterDot" class="status-dot"></span>
                     <span id="statusClusterText">Server Offline</span>
@@ -232,6 +235,7 @@
                   <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
                 </button>
                 <div id="headerOverflowMenu" class="dropdown-menu hidden">
+                  <button id="btnMenuRenameInstance" class="dropdown-item">Rename Instance…</button>
                   <button id="btnMenuAttachFolder" class="dropdown-item">Attach Workspace Folder…</button>
                   <button id="btnMenuContextSettings" class="dropdown-item">Context Settings</button>
                   <button id="btnMenuResetContext" class="dropdown-item">Reset All Context Counters</button>
@@ -661,6 +665,56 @@
       <div class="modal-footer">
         <button id="btnCancelConvModal" class="btn btn-secondary">Cancel</button>
         <button id="btnSaveConvModal" class="btn btn-primary">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Instance -->
+  <div id="createInstanceModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Create New Instance</h3>
+      </div>
+      <div class="modal-body settings-form">
+        <div class="form-row">
+          <label for="createInstNameInput">Instance Name <span class="muted" style="font-weight:400;">(optional)</span></label>
+          <input id="createInstNameInput" type="text" maxlength="120" class="text-input" placeholder="Leave blank to use first folder name" />
+        </div>
+        <div class="form-row">
+          <div class="inline-between">
+            <div class="inline-row" style="gap:6px;">
+              <label style="font-size:12px; font-weight:550; color:var(--text-2);">Attached Folders</label>
+              <span id="createInstFolderCount" class="count-pill">0</span>
+            </div>
+            <button id="btnCreateInstAddFolder" type="button" class="btn btn-secondary btn-xs">+ Add Folder(s)</button>
+          </div>
+          <div id="createInstFoldersList" class="create-folder-list"></div>
+          <span class="muted" style="font-size:11.5px;">All attached folders stay active simultaneously in MCP. The first folder is used as the default name if left blank.</span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelCreateInst" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="btnSubmitCreateInst" type="button" class="btn btn-primary" disabled>Create Instance</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Rename Instance -->
+  <div id="renameInstanceModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Rename Instance</h3>
+      </div>
+      <div class="modal-body settings-form">
+        <div class="form-row">
+          <label for="renameInstInput">Instance Name</label>
+          <input id="renameInstInput" type="text" maxlength="120" class="text-input" placeholder="Enter instance name" />
+          <span id="renameInstHint" class="muted" style="font-size:11.5px; word-break:break-all;"></span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelRenameInst" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="btnSaveRenameInst" type="button" class="btn btn-primary">Save Name</button>
       </div>
     </div>
   </div>

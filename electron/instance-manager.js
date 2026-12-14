@@ -1080,23 +1080,48 @@ class InstanceManager extends EventEmitter {
     return this.cloudflaredPromise;
   }
 
-  async addInstance({ projectDir, name, approvalMode, autoStart = true } = {}) {
-    if (!projectDir || !fs.existsSync(projectDir)) {
-      throw new Error('Selected folder does not exist.');
+  async addInstance({ projectDir, folders, name, approvalMode, autoStart = true } = {}) {
+    const rawList = [];
+    if (Array.isArray(folders)) {
+      for (const f of folders) {
+        if (typeof f === 'string' && f.trim()) rawList.push(f.trim());
+      }
     }
-    const resolvedDir = path.resolve(projectDir);
+    if (typeof projectDir === 'string' && projectDir.trim()) {
+      const pTrim = projectDir.trim();
+      const pResolved = path.resolve(pTrim);
+      if (!rawList.some((f) => path.resolve(f).toLowerCase() === pResolved.toLowerCase())) {
+        rawList.unshift(pTrim);
+      }
+    }
+    if (!rawList.length) {
+      throw new Error('Please attach at least one existing folder.');
+    }
+
+    const resolvedFolders = [];
+    for (const f of rawList) {
+      if (!fs.existsSync(f)) {
+        throw new Error(`Selected folder does not exist: ${f}`);
+      }
+      const resolved = path.resolve(f);
+      if (!resolvedFolders.some((x) => x.toLowerCase() === resolved.toLowerCase())) {
+        resolvedFolders.push(resolved);
+      }
+    }
+
+    const resolvedDir = resolvedFolders[0];
     const reservedPorts = new Set(Array.from(this.instances.values()).map((i) => i.config.port));
     const port = await findFreePort(reservedPorts, this.settings.basePort);
     const existingNames = Array.from(this.instances.values()).map((i) => i.config.name);
-    const instanceName = name && String(name).trim()
-      ? String(name).trim()
-      : sanitizeInstanceName(resolvedDir, existingNames);
+    const trimmedName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+    const instanceName = trimmedName || sanitizeInstanceName(resolvedDir, existingNames);
 
     const now = Date.now();
     const inst = this._createRuntimeState({
       id: crypto.randomUUID(),
       name: instanceName,
       projectDir: resolvedDir,
+      folders: resolvedFolders,
       port,
       authToken: generateAuthToken(),
       tokenRotatedAt: now,
@@ -1109,7 +1134,9 @@ class InstanceManager extends EventEmitter {
 
     this.instances.set(inst.config.id, inst);
     this._savePersistedInstances();
-    this._pushLog(inst, 'system', 'info', `Created instance "${inst.config.name}" for ${resolvedDir} on port ${port}`);
+    const extraCount = resolvedFolders.length - 1;
+    const extraSuffix = extraCount > 0 ? ` (+${extraCount} attached folder${extraCount === 1 ? '' : 's'})` : '';
+    this._pushLog(inst, 'system', 'info', `Created instance "${inst.config.name}" for ${resolvedDir}${extraSuffix} on port ${port}`);
     this._emitState(inst.config.id);
 
     if (autoStart) {
@@ -1118,6 +1145,23 @@ class InstanceManager extends EventEmitter {
       });
     }
 
+    return this._serializeInstance(inst);
+  }
+
+  renameInstance(id, name) {
+    const inst = this.instances.get(id);
+    if (!inst) return null;
+    const nextName = String(name || '').trim().slice(0, 120);
+    if (!nextName) {
+      throw new Error('Instance name cannot be empty.');
+    }
+    if (inst.config.name !== nextName) {
+      const prevName = inst.config.name;
+      inst.config.name = nextName;
+      this._savePersistedInstances();
+      this._pushLog(inst, 'system', 'info', `Renamed instance "${prevName}" to "${nextName}"`);
+      this._emitState(id);
+    }
     return this._serializeInstance(inst);
   }
 

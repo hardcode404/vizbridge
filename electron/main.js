@@ -122,8 +122,21 @@ function registerIpcHandlers() {
     return res.filePaths[0];
   });
 
+  ipcMain.handle('bridge:pick-folders', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Project Folder(s) for Bridge Instance',
+      properties: ['openDirectory', 'multiSelections']
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths.length) return [];
+    return res.filePaths;
+  });
+
   ipcMain.handle('bridge:add-instance', async (_event, opts) => {
     return instanceManager.addInstance(opts);
+  });
+
+  ipcMain.handle('bridge:rename-instance', (_event, { id, name }) => {
+    return instanceManager.renameInstance(id, name);
   });
 
   ipcMain.handle('bridge:start-instance', async (_event, id) => {

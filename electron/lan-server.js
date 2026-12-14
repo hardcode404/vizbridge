@@ -581,6 +581,12 @@ function createLanControlServer({
           sendJson(res, 200, { ok: true, instance: updated });
           return;
         }
+        if (method === 'POST' && rest === '/rename') {
+          const body = await readJsonBody(req);
+          const updated = instanceManager.renameInstance(instId, body.name);
+          sendJson(res, 200, { ok: true, instance: updated });
+          return;
+        }
         if (method === 'POST' && rest === '/logs/clear') {
           instanceManager.clearLogs(instId);
           sendJson(res, 200, { ok: true });

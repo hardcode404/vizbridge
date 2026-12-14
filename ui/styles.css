@@ -336,6 +336,7 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 
 .title-line { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; height: 24px; overflow: hidden; }
 .title-line h1 { font-size: 16px; font-weight: 600; letter-spacing: -0.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; min-width: 0; }
+.title-line .icon-btn-xs { flex-shrink: 0; }
 .header-sub { margin-top: 3px; font-size: 12px; color: var(--muted); }
 
 .status-cluster {
@@ -923,6 +924,29 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 .regen-item { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
 .regen-item-url { display: flex; gap: 6px; margin-top: 8px; }
 .regen-item-url input { flex: 1; height: 28px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0 8px; color: var(--text); font-size: 11.5px; }
+
+.create-folder-list {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px;
+  min-height: 76px; max-height: 220px; overflow-y: auto;
+  border-radius: 8px; border: 1px solid var(--border); background: var(--bg);
+}
+.create-folder-empty {
+  margin: auto; text-align: center; padding: 14px 10px;
+  font-size: 12px; color: var(--muted);
+}
+.create-folder-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface);
+}
+.create-folder-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.create-folder-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.create-folder-name { font-size: 12.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.create-folder-primary {
+  font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; flex-shrink: 0;
+  background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent);
+}
+.create-folder-path { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.create-folder-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 .spin { animation: spin 0.7s linear infinite; }

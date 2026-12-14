@@ -57,6 +57,8 @@ const state = {
   intelCache: { folder: '', git: null, rules: [], skills: [] },
   logFilter: 'all',
   pendingDeleteId: null,
+  pendingRenameInstId: null,
+  pendingCreateFolders: [],
   pendingHistoryAction: null,
   convModalMode: null,
   instInstrEditId: null,
@@ -445,6 +447,7 @@ function renderSidebar() {
           </button>
         </div>
         <div class="dropdown-menu hidden">
+          <button class="dropdown-item act-rename">Rename Instance…</button>
           <button class="dropdown-item act-copy" ${inst.mcpUrl ? '' : 'disabled'}>Copy MCP URL</button>
           <button class="dropdown-item act-open">Open Active Folder</button>
           <button class="dropdown-item act-toggle">${isRunning ? 'Stop Instance' : 'Start Instance'}</button>
@@ -479,6 +482,7 @@ function renderSidebar() {
       if (wasHidden) menu.classList.remove('hidden');
     };
     menu.onclick = (e) => e.stopPropagation();
+    menu.querySelector('.act-rename').onclick = () => { closeAllDropdowns(); openRenameInstanceModal(inst); };
     menu.querySelector('.act-copy').onclick = () => { closeAllDropdowns(); copyMcpUrl(inst); };
     menu.querySelector('.act-open').onclick = () => { closeAllDropdowns(); window.bridgeApi.openFolder(inst.projectDir); };
     menu.querySelector('.act-toggle').onclick = async () => {
@@ -2249,6 +2253,167 @@ function openConvModal(mode, inst, conv = null) {
   setTimeout(() => el('convTitleInput').focus(), 20);
 }
 
+function renderCreateInstanceFolders() {
+  const list = el('createInstFoldersList');
+  const countEl = el('createInstFolderCount');
+  const submitBtn = el('btnSubmitCreateInst');
+  const nameInput = el('createInstNameInput');
+  const folders = Array.isArray(state.pendingCreateFolders) ? state.pendingCreateFolders : [];
+
+  if (countEl) countEl.textContent = String(folders.length);
+  if (submitBtn) submitBtn.disabled = folders.length === 0;
+  if (nameInput) {
+    nameInput.placeholder = folders.length > 0
+      ? `Leave blank to use "${folderLabel(folders[0])}"`
+      : 'Leave blank to use first folder name';
+  }
+  if (!list) return;
+
+  if (!folders.length) {
+    list.innerHTML = '<div class="create-folder-empty">No folders attached yet. Click <strong>+ Add Folder(s)</strong> to choose one or more project folders.</div>';
+    return;
+  }
+
+  list.innerHTML = '';
+  folders.forEach((folderPath, idx) => {
+    const row = document.createElement('div');
+    row.className = 'create-folder-row';
+    row.innerHTML = `
+      <div class="create-folder-info">
+        <div class="create-folder-top">
+          <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+          <span class="create-folder-name" title="${escapeHtml(folderPath)}">${escapeHtml(folderLabel(folderPath))}</span>
+          ${idx === 0 ? '<span class="create-folder-primary" title="Primary folder & default name if left blank">Primary</span>' : ''}
+        </div>
+        <div class="create-folder-path mono" title="${escapeHtml(folderPath)}">${escapeHtml(folderPath)}</div>
+      </div>
+      <div class="create-folder-actions">
+        ${idx > 0 ? '<button type="button" class="icon-btn-xs btn-make-primary" title="Move to first (Primary)">↑</button>' : ''}
+        <button type="button" class="icon-btn-xs btn-remove-folder" title="Remove folder">&times;</button>
+      </div>
+    `;
+    const makePrimaryBtn = row.querySelector('.btn-make-primary');
+    if (makePrimaryBtn) {
+      makePrimaryBtn.onclick = () => {
+        const [picked] = state.pendingCreateFolders.splice(idx, 1);
+        state.pendingCreateFolders.unshift(picked);
+        renderCreateInstanceFolders();
+      };
+    }
+    row.querySelector('.btn-remove-folder').onclick = () => {
+      state.pendingCreateFolders.splice(idx, 1);
+      renderCreateInstanceFolders();
+    };
+    list.appendChild(row);
+  });
+}
+
+function openCreateInstanceModal() {
+  state.pendingCreateFolders = [];
+  if (el('createInstNameInput')) el('createInstNameInput').value = '';
+  renderCreateInstanceFolders();
+  el('createInstanceModal').classList.remove('hidden');
+  setTimeout(() => el('createInstNameInput')?.focus(), 20);
+}
+
+async function addFoldersToCreateModal() {
+  let picked = [];
+  if (typeof window.bridgeApi.pickFolders === 'function') {
+    const res = await window.bridgeApi.pickFolders();
+    if (Array.isArray(res)) picked = res;
+  } else {
+    const single = await window.bridgeApi.pickFolder();
+    if (single) picked = [single];
+  }
+  if (!picked.length) return;
+  let added = 0;
+  for (const folder of picked) {
+    const clean = String(folder || '').trim();
+    if (!clean) continue;
+    if (!state.pendingCreateFolders.some((f) => f.toLowerCase() === clean.toLowerCase())) {
+      state.pendingCreateFolders.push(clean);
+      added += 1;
+    }
+  }
+  renderCreateInstanceFolders();
+  if (added === 0) {
+    showToast('Folder already attached', 'info');
+  }
+}
+
+async function submitCreateInstance() {
+  const folders = state.pendingCreateFolders.slice();
+  if (!folders.length) {
+    showToast('Please attach at least one folder', 'error');
+    return;
+  }
+  const name = el('createInstNameInput') ? el('createInstNameInput').value.trim() : '';
+  const btn = el('btnSubmitCreateInst');
+  if (btn) btn.disabled = true;
+  try {
+    const created = await window.bridgeApi.addInstance({
+      name,
+      projectDir: folders[0],
+      folders
+    });
+    el('createInstanceModal').classList.add('hidden');
+    state.pendingCreateFolders = [];
+    const idx = state.instances.findIndex((i) => i.id === created.id);
+    if (idx === -1) state.instances.push(created);
+    else state.instances[idx] = created;
+    state.viewMode = 'instance';
+    state.selectedId = created.id;
+    state.folderFilter = Array.isArray(created.folders) && created.folders.length > 1 ? 'all' : created.projectDir;
+    clearConvSelections();
+    renderAll();
+    refreshIntelForCurrentFilter(created);
+    showToast(`Created "${created.name}" on port :${created.port}`);
+  } catch (err) {
+    showToast(`Error: ${err.message}`, 'error');
+  } finally {
+    if (btn) btn.disabled = state.pendingCreateFolders.length === 0;
+  }
+}
+
+function openRenameInstanceModal(inst) {
+  if (!inst) return;
+  state.pendingRenameInstId = inst.id;
+  if (el('renameInstInput')) {
+    el('renameInstInput').value = inst.name || '';
+  }
+  if (el('renameInstHint')) {
+    el('renameInstHint').textContent = `Primary folder: ${inst.projectDir}`;
+  }
+  el('renameInstanceModal').classList.remove('hidden');
+  setTimeout(() => {
+    const inp = el('renameInstInput');
+    if (inp) { inp.focus(); inp.select(); }
+  }, 20);
+}
+
+async function submitRenameInstance() {
+  const id = state.pendingRenameInstId;
+  if (!id) return;
+  const nextName = el('renameInstInput') ? el('renameInstInput').value.trim() : '';
+  if (!nextName) {
+    showToast('Please enter an instance name', 'error');
+    return;
+  }
+  try {
+    const updated = await window.bridgeApi.renameInstance(id, nextName);
+    el('renameInstanceModal').classList.add('hidden');
+    state.pendingRenameInstId = null;
+    if (updated) {
+      const idx = state.instances.findIndex((i) => i.id === updated.id);
+      if (idx !== -1) state.instances[idx] = updated;
+      renderAll();
+    }
+    showToast(`Renamed instance to "${nextName}"`);
+  } catch (err) {
+    showToast(`Rename failed: ${err.message}`, 'error');
+  }
+}
+
 function openDeleteModal(inst) {
   state.pendingDeleteId = inst.id;
   el('deleteTargetName').textContent = inst.name;
@@ -2396,21 +2561,7 @@ async function refreshLanStatusUI() {
 // EVENT WIRING
 // ==========================================
 async function handleAddFolder() {
-  const folderPath = await window.bridgeApi.pickFolder();
-  if (!folderPath) return;
-  try {
-    const created = await window.bridgeApi.addInstance({ projectDir: folderPath });
-    const idx = state.instances.findIndex((i) => i.id === created.id);
-    if (idx === -1) state.instances.push(created);
-    else state.instances[idx] = created;
-    state.viewMode = 'instance';
-    state.selectedId = created.id;
-    state.folderFilter = created.projectDir;
-    clearConvSelections();
-    renderAll();
-    refreshWorkspaceIntel(created.projectDir);
-    showToast(`Created "${created.name}" on port :${created.port}`);
-  } catch (err) { showToast(`Error: ${err.message}`, 'error'); }
+  openCreateInstanceModal();
 }
 
 async function attachFolderToSelected() {
@@ -2426,6 +2577,47 @@ el('btnAddFolder').onclick = handleAddFolder;
 el('btnEmptyAdd').onclick = handleAddFolder;
 el('btnAddWorkspaceFolder').onclick = attachFolderToSelected;
 el('btnMenuAttachFolder').onclick = () => { closeAllDropdowns(); attachFolderToSelected(); };
+if (el('btnRenameInstance')) {
+  el('btnRenameInstance').onclick = () => {
+    const inst = getSelectedInstance();
+    if (inst) openRenameInstanceModal(inst);
+  };
+}
+if (el('btnMenuRenameInstance')) {
+  el('btnMenuRenameInstance').onclick = () => {
+    closeAllDropdowns();
+    const inst = getSelectedInstance();
+    if (inst) openRenameInstanceModal(inst);
+  };
+}
+if (el('btnCreateInstAddFolder')) el('btnCreateInstAddFolder').onclick = addFoldersToCreateModal;
+if (el('btnCancelCreateInst')) el('btnCancelCreateInst').onclick = () => {
+  state.pendingCreateFolders = [];
+  el('createInstanceModal').classList.add('hidden');
+};
+if (el('btnSubmitCreateInst')) el('btnSubmitCreateInst').onclick = submitCreateInstance;
+if (el('createInstNameInput')) {
+  el('createInstNameInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (state.pendingCreateFolders.length > 0) submitCreateInstance();
+      else addFoldersToCreateModal();
+    }
+  });
+}
+if (el('btnCancelRenameInst')) el('btnCancelRenameInst').onclick = () => {
+  state.pendingRenameInstId = null;
+  el('renameInstanceModal').classList.add('hidden');
+};
+if (el('btnSaveRenameInst')) el('btnSaveRenameInst').onclick = submitRenameInstance;
+if (el('renameInstInput')) {
+  el('renameInstInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitRenameInstance();
+    }
+  });
+}
 
 el('btnToggleLeft').onclick = () => toggleLeftSidebar();
 el('btnToggleLeftArch').onclick = () => toggleLeftSidebar();
@@ -3381,7 +3573,7 @@ document.addEventListener('keydown', (e) => {
     toggleRightSidebar();
   } else if (e.key === 'Escape') {
     closeAllDropdowns();
-    ['instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal', 'powerModal'].forEach((id) => {
+    ['createInstanceModal', 'renameInstanceModal', 'instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal', 'powerModal'].forEach((id) => {
       el(id)?.classList.add('hidden');
     });
   }
