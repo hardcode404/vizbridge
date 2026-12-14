@@ -711,6 +711,7 @@
       selectedId: null,
       activeTab: 'overview',
       chatFolderFilter: 'all',
+      cmdFolderFilter: 'all',
       logFilter: 'all',
       showToken: false,
       settings: { brandTitle: 'VizBridge', theme: 'dark', contextBudgetTokens: 512000, contextWarnPct: 70, contextUrgentPct: 90 },
@@ -731,6 +732,39 @@
       if (clean.toLowerCase() === 'all') return 'All Folders';
       const parts = clean.split(/[\\/]/);
       return parts[parts.length - 1] || clean || 'Workspace';
+    }
+
+    function normalizePathKey(p) {
+      return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    }
+
+    function resolveCommandOwnerFolder(inst, cmd) {
+      const folders = inst && Array.isArray(inst.folders) && inst.folders.length
+        ? inst.folders
+        : (inst && inst.projectDir ? [inst.projectDir] : []);
+      const normCwd = normalizePathKey(cmd && cmd.cwd);
+      if (!normCwd) return (inst && inst.projectDir) || folders[0] || '';
+      let best = '';
+      let bestLen = -1;
+      for (const f of folders) {
+        const nf = normalizePathKey(f);
+        if (!nf) continue;
+        if ((normCwd === nf || normCwd.startsWith(`${nf}/`)) && nf.length > bestLen) {
+          best = f;
+          bestLen = nf.length;
+        }
+      }
+      return best || (inst && inst.projectDir) || folders[0] || '';
+    }
+
+    function commandMatchesFolderFilter(inst, cmd, folderFilter) {
+      if (!folderFilter || String(folderFilter).toLowerCase() === 'all') return true;
+      const target = normalizePathKey(folderFilter);
+      if (!target) return true;
+      const owner = resolveCommandOwnerFolder(inst, cmd);
+      if (normalizePathKey(owner) === target) return true;
+      const normCwd = normalizePathKey(cmd && cmd.cwd);
+      return Boolean(normCwd && (normCwd === target || normCwd.startsWith(`${target}/`)));
     }
 
     function fmtTokens(n) {
@@ -1302,25 +1336,57 @@
 
     function renderCommands(inst) {
       const sec = $('tab-commands');
-      const cmds = inst && Array.isArray(inst.commands) ? inst.commands : [];
-      if (!cmds.length) {
-        sec.innerHTML = '<div class="empty-box">No commands recorded yet.</div>';
+      if (!inst) {
+        sec.innerHTML = '<div class="empty-box">No instance selected.</div>';
         return;
       }
+      const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir].filter(Boolean);
+      const allCmds = Array.isArray(inst.commands) ? inst.commands : [];
+
+      if (state.cmdFolderFilter !== 'all' && !folders.some((f) => normalizePathKey(f) === normalizePathKey(state.cmdFolderFilter))) {
+        state.cmdFolderFilter = 'all';
+      }
+
+      const cmds = allCmds.filter((c) => commandMatchesFolderFilter(inst, c, state.cmdFolderFilter));
       const runningCount = cmds.filter((c) => c.status === 'running').length;
       const exitedCount = cmds.length - runningCount;
+      const totalExitedCount = allCmds.filter((c) => c.status !== 'running').length;
+      const isFolderFiltered = state.cmdFolderFilter !== 'all';
       const sorted = cmds.slice().sort((a, b) => ((b.status === 'running') - (a.status === 'running')) || ((b.startTime || b.startedAt || 0) - (a.startTime || a.startedAt || 0)));
+
+      const folderSelectHtml = folders.length > 0 ? `
+        <div class="card" style="padding:10px 12px; gap:6px;">
+          <label class="field-label" for="mCmdFolderSelect" style="margin-bottom:0;">Workspace Folder</label>
+          <select id="mCmdFolderSelect" class="select-input">
+            <option value="all" ${state.cmdFolderFilter === 'all' ? 'selected' : ''}>All Folders (${allCmds.length})</option>
+            ${folders.map((f) => {
+              const count = allCmds.filter((c) => commandMatchesFolderFilter(inst, c, f)).length;
+              const sel = state.cmdFolderFilter !== 'all' && normalizePathKey(state.cmdFolderFilter) === normalizePathKey(f);
+              return `<option value="${esc(f)}" ${sel ? 'selected' : ''}>${esc(folderLabel(f))} (${count})</option>`;
+            }).join('')}
+          </select>
+        </div>
+      ` : '';
+
+      const clearBtnsHtml = isFolderFiltered
+        ? `
+          <div class="flex-row" style="gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+            <button id="mBtnClearExitedCmds" class="btn btn-secondary btn-sm" ${exitedCount > 0 ? '' : 'disabled'}>${exitedCount > 0 ? `Clear Folder (${exitedCount})` : 'Clear Folder'}</button>
+            <button id="mBtnClearAllExitedCmds" class="btn btn-secondary btn-sm" ${totalExitedCount > 0 ? '' : 'disabled'}>${totalExitedCount > 0 ? `Clear All (${totalExitedCount})` : 'Clear All'}</button>
+          </div>
+        `
+        : `<button id="mBtnClearAllExitedCmds" class="btn btn-secondary btn-sm" ${totalExitedCount > 0 ? '' : 'disabled'}>${totalExitedCount > 0 ? `Clear Exited (${totalExitedCount})` : 'Clear Exited'}</button>`;
 
       const toolbarHtml = `
         <div class="card" style="padding:10px 12px;">
-          <div class="flex-row" style="justify-content:space-between;">
+          <div class="flex-row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
             <span class="muted">${runningCount} running · ${exitedCount} exited</span>
-            <button id="mBtnClearExitedCmds" class="btn btn-secondary btn-sm" ${exitedCount > 0 ? '' : 'disabled'}>${exitedCount > 0 ? `Clear Exited (${exitedCount})` : 'Clear Exited'}</button>
+            ${clearBtnsHtml}
           </div>
         </div>
       `;
 
-      const listHtml = sorted.map((c) => {
+      const listHtml = sorted.length ? sorted.map((c) => {
         const status = String(c.status || 'exited').toLowerCase();
         const running = status === 'running';
         const hasCode = c.code !== null && c.code !== undefined;
@@ -1330,10 +1396,14 @@
         const statusLabel = running
           ? 'running'
           : `${c.status || 'exited'}${hasCode ? ` (${c.code})` : ''}`;
+        const ownerFolder = resolveCommandOwnerFolder(inst, c);
         return `
           <div class="cmd-item" data-cmd-card="${esc(c.id)}">
             <div class="card-head">
-              <span class="status-pill ${pillCls}"><span class="dot"></span><span>${esc(statusLabel)}</span></span>
+              <div class="flex-row" style="gap:6px;">
+                <span class="status-pill ${pillCls}"><span class="dot"></span><span>${esc(statusLabel)}</span></span>
+                ${ownerFolder ? `<span class="chip">${esc(folderLabel(ownerFolder))}</span>` : ''}
+              </div>
               <span class="muted">${esc(fmtTime(c.startTime || c.startedAt))}</span>
             </div>
             <div class="mono" style="font-size:13px; word-break:break-word;">${esc(c.command || '')}</div>
@@ -1344,16 +1414,34 @@
             </div>
           </div>
         `;
-      }).join('');
+      }).join('') : `<div class="empty-box">${allCmds.length ? 'No commands in this folder yet.' : 'No commands recorded yet.'}</div>`;
 
-      sec.innerHTML = `${toolbarHtml}${listHtml}`;
+      sec.innerHTML = `${folderSelectHtml}${toolbarHtml}${listHtml}`;
+
+      if ($('mCmdFolderSelect')) {
+        $('mCmdFolderSelect').onchange = (e) => {
+          state.cmdFolderFilter = e.target.value || 'all';
+          renderCommands(inst);
+        };
+      }
 
       if ($('mBtnClearExitedCmds')) {
         $('mBtnClearExitedCmds').onclick = async () => {
           try {
-            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: '{}' });
+            const payload = state.cmdFolderFilter !== 'all' ? { folder: state.cmdFolderFilter } : {};
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: JSON.stringify(payload) });
             const n = Number(res && res.removed) || 0;
             showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'}` : 'No exited commands to clear');
+          } catch (err) { showToast(err.message || 'Failed to clear commands'); }
+        };
+      }
+
+      if ($('mBtnClearAllExitedCmds')) {
+        $('mBtnClearAllExitedCmds').onclick = async () => {
+          try {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: '{}' });
+            const n = Number(res && res.removed) || 0;
+            showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'} across instance` : 'No exited commands to clear');
           } catch (err) { showToast(err.message || 'Failed to clear commands'); }
         };
       }
@@ -1559,6 +1647,7 @@
     $('instanceSelect').onchange = (e) => {
       state.selectedId = e.target.value;
       state.chatFolderFilter = 'all';
+      state.cmdFolderFilter = 'all';
       state.showToken = false;
       renderAll();
     };

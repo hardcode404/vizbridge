@@ -774,6 +774,56 @@ function emitCmdExit(entry, code, signal, status) {
   pruneFinishedActiveProcesses();
 }
 
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (e) {
+    return Boolean(e && e.code === 'EPERM');
+  }
+}
+
+function reconcileRunningProcesses() {
+  let reconciled = 0;
+  for (const entry of activeProcesses.values()) {
+    if (!entry || entry.status !== 'running') continue;
+    const proc = entry.proc;
+    const pid = entry.pid || (proc && proc.pid);
+    const exited = !proc || proc.exitCode !== null || proc.signalCode !== null || (pid ? !isPidAlive(pid) : false);
+    if (exited) {
+      const code = proc && proc.exitCode !== null && proc.exitCode !== undefined ? proc.exitCode : null;
+      const signal = proc && proc.signalCode ? proc.signalCode : null;
+      const st = entry.stoppedByUser ? 'stopped' : 'exited';
+      if (entry.jobRecord && entry.jobRecord.status === 'running') {
+        entry.jobRecord.status = code !== null ? `exited with code ${code}` : 'exited (process no longer running)';
+        entry.jobRecord.endTime = Date.now();
+      }
+      emitCmdExit(entry, code, signal, st);
+      reconciled += 1;
+    }
+  }
+  for (const job of backgroundJobs.values()) {
+    if (!job || !job.record || job.record.status !== 'running') continue;
+    const proc = job.proc;
+    const pid = proc && proc.pid;
+    const exited = !proc || proc.exitCode !== null || proc.signalCode !== null || (pid ? !isPidAlive(pid) : false);
+    if (exited) {
+      const code = proc && proc.exitCode !== null && proc.exitCode !== undefined ? proc.exitCode : null;
+      const signal = proc && proc.signalCode ? proc.signalCode : null;
+      job.record.status = code !== null ? `exited with code ${code}` : 'exited (process no longer running)';
+      job.record.endTime = Date.now();
+      const entry = activeProcesses.get(`job-${job.record.id}`);
+      if (entry && !entry.exitEmitted) {
+        emitCmdExit(entry, code, signal, entry.stoppedByUser ? 'stopped' : 'exited');
+      }
+      reconciled += 1;
+    }
+  }
+  return reconciled;
+}
+
 function findActiveProcess(id) {
   if (id === undefined || id === null) return null;
   const key = String(id);
@@ -782,14 +832,39 @@ function findActiveProcess(id) {
 
 function stopProcessById(id) {
   const entry = findActiveProcess(id);
-  if (!entry) return false;
-  if (entry.status !== 'running') return true;
+  if (!entry) {
+    // Emit a synthetic exit so any desynced UI/parent entry clears its stuck running state.
+    if (id !== undefined && id !== null && String(id).trim()) {
+      emitActivity({
+        kind: 'cmd-exit',
+        id: String(id),
+        code: null,
+        signal: 'SIGTERM',
+        status: 'stopped'
+      });
+    }
+    return false;
+  }
+  if (entry.status !== 'running') {
+    // Re-emit cmd-exit in case the dashboard missed the original exit event (e.g. across hibernate).
+    emitActivity({
+      kind: 'cmd-exit',
+      id: entry.id,
+      code: entry.code !== undefined ? entry.code : null,
+      signal: entry.signal !== undefined ? entry.signal : null,
+      status: entry.status || 'exited'
+    });
+    return true;
+  }
   entry.stoppedByUser = true;
   if (entry.jobRecord) {
     entry.jobRecord.status = 'stopped';
     entry.jobRecord.endTime = Date.now();
   }
   killProcessTree(entry.proc);
+  try { entry.proc?.stdin?.destroy(); } catch (e) {}
+  try { entry.proc?.stdout?.destroy(); } catch (e) {}
+  try { entry.proc?.stderr?.destroy(); } catch (e) {}
   emitCmdExit(entry, null, 'SIGTERM', 'stopped');
   return true;
 }
@@ -820,6 +895,7 @@ function endProcessInput(id) {
 }
 
 function buildSnapshotPayload() {
+  reconcileRunningProcesses();
   const commands = Array.from(activeProcesses.values()).map(p => ({
     id: p.id,
     command: p.command,
@@ -1082,6 +1158,11 @@ if (typeof process.on === 'function') {
     }
     if (msg.type === 'job-stop') {
       stopProcessById(msg.id);
+      return;
+    }
+    if (msg.type === 'reconcile-jobs') {
+      reconcileRunningProcesses();
+      sendIpc(buildSnapshotPayload());
       return;
     }
     if (msg.type === 'job-input') {
@@ -1811,6 +1892,22 @@ function stopAllJobs() {
     if (entry && entry.proc) killProcessTree(entry.proc);
   }
 }
+// Lightweight liveness watchdog: catches child processes that died during sleep/hibernate
+// or exited without closing inherited stdio handles.
+const processLivenessWatchdog = setInterval(() => {
+  let hasRunning = false;
+  for (const entry of activeProcesses.values()) {
+    if (entry && entry.status === 'running') { hasRunning = true; break; }
+  }
+  if (!hasRunning) {
+    for (const job of backgroundJobs.values()) {
+      if (job && job.record && job.record.status === 'running') { hasRunning = true; break; }
+    }
+  }
+  if (hasRunning) reconcileRunningProcesses();
+}, 15000);
+if (typeof processLivenessWatchdog.unref === 'function') processLivenessWatchdog.unref();
+
 process.on('exit', stopAllJobs);
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => { stopAllJobs(); process.exit(0); });
@@ -3047,16 +3144,16 @@ async function handleToolCall(name, args) {
           emitProcOutput(procEntry, 'err', text);
         });
 
-        proc.on('error', (err) => {
-          if (promotedJobRecord) {
-            promotedJobRecord.status = `failed to start: ${err.message}`;
-            promotedJobRecord.endTime = Date.now();
+        let exitFallbackTimer = null;
+        const clearExitFallback = () => {
+          if (exitFallbackTimer) {
+            clearTimeout(exitFallbackTimer);
+            exitFallbackTimer = null;
           }
-          emitCmdExit(procEntry, 1, null, 'error');
-          finish(1, err.message);
-        });
+        };
 
-        proc.on('close', (code, signal) => {
+        const finalizeExecProcess = (code, signal) => {
+          clearExitFallback();
           if (promotedJobRecord) {
             if (promotedJobRecord.status === 'running') {
               promotedJobRecord.status = `exited with code ${code}`;
@@ -3069,6 +3166,28 @@ async function handleToolCall(name, args) {
           }
           const exitCode = code !== null && code !== undefined ? code : 1;
           finish(exitCode, procEntry.stoppedByUser ? 'Stopped by user.' : null);
+        };
+
+        proc.on('error', (err) => {
+          clearExitFallback();
+          if (promotedJobRecord) {
+            promotedJobRecord.status = `failed to start: ${err.message}`;
+            promotedJobRecord.endTime = Date.now();
+          }
+          emitCmdExit(procEntry, 1, null, 'error');
+          finish(1, err.message);
+        });
+
+        proc.on('exit', (code, signal) => {
+          if (procEntry.exitEmitted || exitFallbackTimer) return;
+          exitFallbackTimer = setTimeout(() => {
+            finalizeExecProcess(code, signal);
+          }, 1500);
+          if (typeof exitFallbackTimer.unref === 'function') exitFallbackTimer.unref();
+        });
+
+        proc.on('close', (code, signal) => {
+          finalizeExecProcess(code, signal);
         });
       });
     }
@@ -3086,6 +3205,7 @@ async function handleToolCall(name, args) {
         // Background jobs go through the same safety policy as execute_command.
         await enforceCommandPolicy(cmd, ctx, true);
 
+        reconcileRunningProcesses();
         const running = Array.from(backgroundJobs.values()).filter(j => j.record.status === 'running').length;
         if (running >= MAX_RUNNING_JOBS) {
           throw new Error(`Too many background jobs running (${running}). Stop one with action="stop" first.`);
@@ -3154,14 +3274,31 @@ async function handleToolCall(name, args) {
           if (jobRecord.logs.length > 50) jobRecord.logs.shift();
           emitProcOutput(procEntry, 'err', text);
         });
-        proc.on('close', (code, signal) => {
+        let jobExitFallbackTimer = null;
+        const finalizeBgJob = (code, signal) => {
+          if (jobExitFallbackTimer) {
+            clearTimeout(jobExitFallbackTimer);
+            jobExitFallbackTimer = null;
+          }
           if (jobRecord.status === 'running') jobRecord.status = `exited with code ${code}`;
           jobRecord.endTime = Date.now();
           if (!procEntry.exitEmitted) {
             emitCmdExit(procEntry, code, signal, procEntry.stoppedByUser ? 'stopped' : 'exited');
           }
+        };
+        proc.on('exit', (code, signal) => {
+          if (procEntry.exitEmitted || jobExitFallbackTimer) return;
+          jobExitFallbackTimer = setTimeout(() => finalizeBgJob(code, signal), 1500);
+          if (typeof jobExitFallbackTimer.unref === 'function') jobExitFallbackTimer.unref();
+        });
+        proc.on('close', (code, signal) => {
+          finalizeBgJob(code, signal);
         });
         proc.on('error', err => {
+          if (jobExitFallbackTimer) {
+            clearTimeout(jobExitFallbackTimer);
+            jobExitFallbackTimer = null;
+          }
           // Without this handler a failed spawn would crash the whole server.
           jobRecord.status = `failed to start: ${err.message}`;
           jobRecord.endTime = Date.now();
@@ -3171,6 +3308,7 @@ async function handleToolCall(name, args) {
         backgroundJobs.set(jobId, { proc, record: jobRecord });
         return `Started background job #${jobId}: "${cmd}" (PID: ${proc.pid})`;
       } else if (action === 'list') {
+        reconcileRunningProcesses();
         if (backgroundJobs.size === 0) return 'No background jobs currently running.';
         const list = Array.from(backgroundJobs.values()).map(j => `#${j.record.id} [${j.record.status}] "${j.record.command}" (Started: ${j.record.startTime})`);
         return `Active Background Jobs:\n${list.join('\n')}`;
@@ -3193,6 +3331,7 @@ async function handleToolCall(name, args) {
         }
         return ok ? `Job #${jobId} and its child processes were stopped.` : `Could not stop job #${jobId}.`;
       } else {
+        reconcileRunningProcesses();
         const jobId = args.job_id;
         const job = backgroundJobs.get(jobId);
         if (!job) throw new Error(`Job #${jobId} not found.`);

@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage, powerMonitor } = require('electron');
 const { InstanceManager } = require('./instance-manager');
 const { createLanControlServer } = require('./lan-server');
 const { executeSystemPowerAction } = require('./power-control');
@@ -405,8 +405,11 @@ function registerIpcHandlers() {
     return instanceManager.stopCommand(id, cmdId);
   });
 
-  ipcMain.handle('bridge:clear-exited-commands', (_event, id) => {
-    return instanceManager.clearExitedCommands(id);
+  ipcMain.handle('bridge:clear-exited-commands', (_event, payload) => {
+    if (payload && typeof payload === 'object') {
+      return instanceManager.clearExitedCommands(payload.id, { folder: payload.folder || '' });
+    }
+    return instanceManager.clearExitedCommands(payload);
   });
 
   ipcMain.handle('bridge:get-command-output', (_event, { id, cmdId }) => {
@@ -481,6 +484,17 @@ app.whenReady().then(async () => {
   // Auto-resume saved instances after window is ready
   mainWindow.webContents.once('did-finish-load', () => {
     instanceManager.startAllOnBoot();
+  });
+
+  // Reconcile running commands after OS sleep/hibernate so dead child processes don't stay stuck as "running".
+  powerMonitor.on('resume', () => {
+    if (!instanceManager || typeof instanceManager.reconcileCommands !== 'function') return;
+    instanceManager.reconcileCommands();
+    setTimeout(() => {
+      if (instanceManager && typeof instanceManager.reconcileCommands === 'function') {
+        instanceManager.reconcileCommands();
+      }
+    }, 2000);
   });
 
   app.on('activate', () => {

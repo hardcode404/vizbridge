@@ -242,6 +242,19 @@ test('background job streams output and job-stop kills it with status stopped', 
   child.send({ type: 'job-stop', id: startEv.id });
   const exitEv = await waitForMessage(m => m.type === 'activity' && m.kind === 'cmd-exit' && m.id === startEv.id, 5000, idx);
   assert.equal(exitEv.status, 'stopped');
+
+  // Sending job-stop for a stale/unknown ID still emits a synthetic cmd-exit so desynced UI clears it
+  const idxStale = messages.length;
+  child.send({ type: 'job-stop', id: 'job-stale-999' });
+  const staleExitEv = await waitForMessage(m => m.type === 'activity' && m.kind === 'cmd-exit' && m.id === 'job-stale-999', 5000, idxStale);
+  assert.equal(staleExitEv.status, 'stopped');
+
+  // Sending reconcile-jobs triggers a fresh snapshot with current command statuses
+  const idxRecon = messages.length;
+  child.send({ type: 'reconcile-jobs' });
+  const snapEv = await waitForMessage(m => m.type === 'snapshot' && Array.isArray(m.commands), 5000, idxRecon);
+  const stoppedEntry = snapEv.commands.find(c => c.id === startEv.id);
+  assert.ok(stoppedEntry && stoppedEntry.status === 'stopped');
 });
 
 test('job-input forwards stdin to an interactive readline script', { timeout: 20000 }, async (t) => {

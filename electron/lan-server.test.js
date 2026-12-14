@@ -208,21 +208,40 @@ test('LAN Control server enforces scrypt password auth, 30-day persistent cookie
     assert.equal(modeRes.status, 200);
     assert.equal(manager.getInstance(inst.id).approvalMode, 'review');
 
-    // Clear exited commands via LAN API (keeps running commands)
-    const rt = manager.instances.get(inst.id);
-    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-run', command: 'npm run dev', cwd: projDir });
-    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-done', command: 'npm test', cwd: projDir });
-    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'lan-cmd-done', code: 0, status: 'exited' });
-    const clearCmdRes = await httpRequest(port, `/api/instances/${inst.id}/commands/clear-exited`, {
-      method: 'POST',
-      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
-      body: '{}'
-    });
-    assert.equal(clearCmdRes.status, 200);
-    assert.equal(clearCmdRes.json.ok, true);
-    assert.equal(clearCmdRes.json.removed, 1);
-    assert.equal(manager.getInstance(inst.id).commands.length, 1);
-    assert.equal(manager.getInstance(inst.id).commands[0].id, 'lan-cmd-run');
+    // Clear exited commands via LAN API (supports optional folder scope and keeps running commands)
+    const projDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vizbridge-lan-proj2-'));
+    try {
+      manager.addFolderToInstance(inst.id, projDir2);
+      const rt = manager.instances.get(inst.id);
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-run', command: 'npm run dev', cwd: projDir });
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-done-1', command: 'npm test', cwd: projDir });
+      manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'lan-cmd-done-1', code: 0, status: 'exited' });
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'lan-cmd-done-2', command: 'npm run lint', cwd: projDir2 });
+      manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'lan-cmd-done-2', code: 0, status: 'exited' });
+
+      const clearFolderRes = await httpRequest(port, `/api/instances/${inst.id}/commands/clear-exited`, {
+        method: 'POST',
+        headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder: projDir })
+      });
+      assert.equal(clearFolderRes.status, 200);
+      assert.equal(clearFolderRes.json.ok, true);
+      assert.equal(clearFolderRes.json.removed, 1);
+      assert.equal(manager.getInstance(inst.id).commands.length, 2);
+
+      const clearCmdRes = await httpRequest(port, `/api/instances/${inst.id}/commands/clear-exited`, {
+        method: 'POST',
+        headers: { Cookie: cookieHeader, 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      assert.equal(clearCmdRes.status, 200);
+      assert.equal(clearCmdRes.json.ok, true);
+      assert.equal(clearCmdRes.json.removed, 1);
+      assert.equal(manager.getInstance(inst.id).commands.length, 1);
+      assert.equal(manager.getInstance(inst.id).commands[0].id, 'lan-cmd-run');
+    } finally {
+      fs.rmSync(projDir2, { recursive: true, force: true });
+    }
 
     // Host PC power endpoint: requires auth, confirm=true, and valid action
     const powerNoAuth = await httpRequest(port, '/api/system/power', {

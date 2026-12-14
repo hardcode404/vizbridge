@@ -234,19 +234,71 @@ test('InstanceManager performance optimizations: batched cmd-output, trimmed inl
     assert.equal(fullCmd.outputTruncated, false);
     assert.equal(fullCmd.output.length, cmdSummary.outputLength);
 
-    // 2b. clearExitedCommands removes exited/stopped commands while keeping running ones
-    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-done-1', command: 'echo ok', cwd: projDir });
-    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-done-1', code: 0, status: 'exited' });
-    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-fail-1', command: 'exit 1', cwd: projDir });
-    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-fail-1', code: 1, status: 'exited' });
-    assert.equal(manager.getInstance(inst.id).commands.length, 3);
-    const removedCount = manager.clearExitedCommands(inst.id);
-    assert.equal(removedCount, 2);
-    const remainingCmds = manager.getInstance(inst.id).commands;
-    assert.equal(remainingCmds.length, 1);
-    assert.equal(remainingCmds[0].id, 'cmd-perf-1');
-    assert.equal(remainingCmds[0].status, 'running');
-    assert.equal(manager.clearExitedCommands(inst.id), 0);
+    // 2b. clearExitedCommands removes exited/stopped commands while keeping running ones (and supports folder scope)
+    const projDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vizbridge-perf-proj2-'));
+    try {
+      manager.addFolderToInstance(inst.id, projDir2);
+      const subDir1 = path.join(projDir, 'sub');
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-done-1', command: 'echo ok', cwd: subDir1 });
+      manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-done-1', code: 0, status: 'exited' });
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-done-2', command: 'echo other', cwd: projDir2 });
+      manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-done-2', code: 0, status: 'exited' });
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-fail-1', command: 'exit 1', cwd: projDir });
+      manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-fail-1', code: 1, status: 'exited' });
+      assert.equal(manager.getInstance(inst.id).commands.length, 4);
+
+      // Folder-scoped clear only removes exited commands belonging to projDir (including subDir1)
+      const removedFolder1 = manager.clearExitedCommands(inst.id, { folder: projDir });
+      assert.equal(removedFolder1, 2);
+      const afterFolderClear = manager.getInstance(inst.id).commands;
+      assert.equal(afterFolderClear.length, 2);
+      assert.ok(afterFolderClear.some((c) => c.id === 'cmd-perf-1' && c.status === 'running'));
+      assert.ok(afterFolderClear.some((c) => c.id === 'cmd-done-2' && c.status === 'exited'));
+
+      // Unscoped clear removes remaining exited commands while preserving running ones
+      const removedCount = manager.clearExitedCommands(inst.id);
+      assert.equal(removedCount, 1);
+      const remainingCmds = manager.getInstance(inst.id).commands;
+      assert.equal(remainingCmds.length, 1);
+      assert.equal(remainingCmds[0].id, 'cmd-perf-1');
+      assert.equal(remainingCmds[0].status, 'running');
+      assert.equal(manager.clearExitedCommands(inst.id), 0);
+
+      // 2c. Hibernate / stale-command reconciliation: snapshot sync, stopCommand fallback, and reconcileCommands
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-stale-snap', command: 'node server.js', cwd: projDir, pid: 999999 });
+      manager._applySnapshot(rt, {
+        files: [],
+        commands: [
+          { id: 'cmd-perf-1', command: 'npm run dev', cwd: projDir, status: 'running' }
+        ]
+      });
+      assert.equal(
+        manager.getInstance(inst.id).commands.find((c) => c.id === 'cmd-stale-snap').status,
+        'exited',
+        'snapshot missing a previously running command should reconcile it to exited'
+      );
+
+      // stopCommand on a stuck running command with a dead PID / no server clears it immediately
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-stuck-stop', command: 'node stuck.js', cwd: projDir, pid: 999999 });
+      const stopOk = manager.stopCommand(inst.id, 'cmd-stuck-stop');
+      assert.equal(stopOk, true);
+      assert.equal(
+        manager.getInstance(inst.id).commands.find((c) => c.id === 'cmd-stuck-stop').status,
+        'stopped',
+        'stopCommand must immediately transition a dead/disconnected running command to stopped'
+      );
+
+      // reconcileCommands sweeps dead-PID or disconnected-server running commands after wake
+      manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-wake-dead', command: 'node wake.js', cwd: projDir, pid: 999999 });
+      const reconciled = manager.reconcileCommands(inst.id);
+      assert.ok(reconciled >= 1);
+      assert.equal(
+        manager.getInstance(inst.id).commands.find((c) => c.id === 'cmd-wake-dead').status,
+        'exited'
+      );
+    } finally {
+      fs.rmSync(projDir2, { recursive: true, force: true });
+    }
 
     // 3. _serializeInstance() uses cached/async git & cached checkpoints without blocking main thread
     const t0 = performance.now();
@@ -269,6 +321,72 @@ test('InstanceManager performance optimizations: batched cmd-output, trimmed inl
     assert.ok(reloadedConv && reloadedConv.plan && reloadedConv.plan.length === 1);
   } finally {
     fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('InstanceManager filters clearExitedCommands by folder and reconciles stale/dead commands after hibernate', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-cmd-reconcile-home-'));
+  const folderA = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-cmd-folder-a-'));
+  const folderB = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-cmd-folder-b-'));
+  const subA = path.join(folderA, 'packages', 'web');
+  fs.mkdirSync(subA, { recursive: true });
+
+  try {
+    const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const inst = await manager.addInstance({ projectDir: folderA, name: 'Cmd Reconcile Test', autoStart: false });
+    manager.addFolderToInstance(inst.id, folderB);
+    const rt = manager.instances.get(inst.id);
+
+    // 1. Folder-scoped clearExitedCommands matches subfolders and preserves other folders + running cmds
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-a-done', command: 'npm test', cwd: subA });
+    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-a-done', code: 0, status: 'exited' });
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-b-done', command: 'npm run build', cwd: folderB });
+    manager._handleActivityEvent(rt, { kind: 'cmd-exit', id: 'cmd-b-done', code: 0, status: 'exited' });
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-a-run', command: 'npm run dev', cwd: folderA, pid: 999999 });
+
+    const removedA = manager.clearExitedCommands(inst.id, { folder: folderA });
+    assert.equal(removedA, 1, 'should clear only exited command under folderA (including subfolder)');
+    const idsAfterA = manager.getInstance(inst.id).commands.map((c) => c.id).sort();
+    assert.deepEqual(idsAfterA, ['cmd-a-run', 'cmd-b-done']);
+
+    // 2. stopCommand on a stuck command with dead PID / disconnected server marks it stopped immediately
+    const sentMsgs = [];
+    rt.serverProcess = { connected: true, send: (m) => sentMsgs.push(m) };
+    rt.serverStatus = 'online';
+    const stoppedOk = manager.stopCommand(inst.id, 'cmd-a-run');
+    assert.equal(stoppedOk, true);
+    assert.ok(sentMsgs.some((m) => m.type === 'job-stop' && m.id === 'cmd-a-run'));
+    const stoppedCmd = manager.getInstance(inst.id).commands.find((c) => c.id === 'cmd-a-run');
+    assert.equal(stoppedCmd.status, 'stopped', 'dead-PID command should transition to stopped immediately');
+
+    // 3. reconcileCommands sweeps stale running commands with dead PIDs (e.g. post-hibernate wake)
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-hib-1', command: 'node server.js', cwd: folderB, pid: 999998 });
+    const reconciled = manager.reconcileCommands(inst.id);
+    assert.equal(reconciled, 1);
+    assert.ok(sentMsgs.some((m) => m.type === 'reconcile-jobs'));
+    const hibCmd = manager.getInstance(inst.id).commands.find((c) => c.id === 'cmd-hib-1');
+    assert.equal(hibCmd.status, 'exited');
+
+    // 4. _applySnapshot reconciles locally running commands missing from or finished in server snapshot
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-snap-missing', command: 'vite', cwd: folderA, pid: process.pid });
+    manager._handleActivityEvent(rt, { kind: 'cmd-start', id: 'cmd-snap-done', command: 'tsc', cwd: folderA, pid: process.pid });
+    manager._applySnapshot(rt, {
+      files: [],
+      commands: [
+        { id: 'cmd-snap-done', command: 'tsc', cwd: folderA, status: 'exited', code: 0, endTime: Date.now(), lines: [] }
+      ]
+    });
+    const afterSnap = manager.getInstance(inst.id).commands;
+    assert.equal(afterSnap.find((c) => c.id === 'cmd-snap-missing').status, 'exited');
+    assert.equal(afterSnap.find((c) => c.id === 'cmd-snap-done').status, 'exited');
+    assert.equal(afterSnap.find((c) => c.id === 'cmd-snap-done').code, 0);
+
+    rt.serverProcess = null;
+    await manager.shutdown();
+  } finally {
+    fs.rmSync(folderA, { recursive: true, force: true });
+    fs.rmSync(folderB, { recursive: true, force: true });
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

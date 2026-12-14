@@ -152,6 +152,65 @@ function sanitizeInstanceName(projectDir, existingNames = []) {
   return `${base} (${n})`;
 }
 
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (e) {
+    return Boolean(e && e.code === 'EPERM');
+  }
+}
+
+function killPidTree(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    if (process.platform === 'win32') {
+      execSync(`taskkill /PID ${num} /T /F`, { stdio: 'ignore', windowsHide: true });
+    } else {
+      try { process.kill(-num, 'SIGTERM'); } catch (e) { process.kill(num, 'SIGTERM'); }
+    }
+    return true;
+  } catch (e) {
+    return !isPidAlive(num);
+  }
+}
+
+function normalizeFolderKey(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function resolveCommandOwnerFolder(cmdCwd, folders, defaultFolder = '') {
+  const list = Array.isArray(folders) && folders.length
+    ? folders.filter(Boolean)
+    : (defaultFolder ? [defaultFolder] : []);
+  const normCwd = normalizeFolderKey(cmdCwd);
+  if (!normCwd) return defaultFolder || list[0] || '';
+  let best = '';
+  let bestLen = -1;
+  for (const f of list) {
+    const nf = normalizeFolderKey(f);
+    if (!nf) continue;
+    if ((normCwd === nf || normCwd.startsWith(`${nf}/`)) && nf.length > bestLen) {
+      best = f;
+      bestLen = nf.length;
+    }
+  }
+  return best || defaultFolder || list[0] || '';
+}
+
+function commandMatchesFolderFilter(cmd, folderFilter, folders, defaultFolder = '') {
+  if (!folderFilter || String(folderFilter).trim().toLowerCase() === 'all') return true;
+  const target = normalizeFolderKey(folderFilter);
+  if (!target) return true;
+  const owner = resolveCommandOwnerFolder(cmd && cmd.cwd, folders, defaultFolder);
+  if (normalizeFolderKey(owner) === target) return true;
+  const normCwd = normalizeFolderKey(cmd && cmd.cwd);
+  return Boolean(normCwd && (normCwd === target || normCwd.startsWith(`${target}/`)));
+}
+
 function killProcessTree(child) {
   if (!child || !child.pid) return;
   try {
@@ -188,6 +247,7 @@ class InstanceManager extends EventEmitter {
     this.checkpointCache = new Map(); // folderLower -> { dirMtimeMs, idxMtimeMs, entries }
     this.convSaveTimers = new Map(); // instId -> timeout
     this.cmdOutputBatches = new Map(); // instId::cmdId -> { instanceId, cmdId, chunk, timer }
+    this.cmdStopTimers = new Map(); // instId::cmdId -> timeout
     this._ensureDirs();
     this._loadSettings();
     this._loadArchivedConversations();
@@ -1221,6 +1281,7 @@ class InstanceManager extends EventEmitter {
     child.on('exit', (code, signal) => {
       if (this.isShuttingDown || inst.serverProcess !== child) return;
       inst.approvals = [];
+      this._markRunningCommandsExited(inst, 'exited');
       if (Date.now() - inst.serverStartedAt > 60000) {
         inst.serverRestarts = 0;
       }
@@ -1675,8 +1736,10 @@ class InstanceManager extends EventEmitter {
       }
       this._emitState(inst.config.id);
     } else if (evt.kind === 'cmd-exit') {
-      this._flushCmdOutputEmit(inst.config.id, String(evt.id));
-      const cmd = inst.commands.get(String(evt.id));
+      const cmdKey = String(evt.id);
+      this._clearCmdStopTimer(inst.config.id, cmdKey);
+      this._flushCmdOutputEmit(inst.config.id, cmdKey);
+      const cmd = inst.commands.get(cmdKey);
       if (cmd) {
         cmd.status = evt.status || 'exited';
         cmd.code = evt.code ?? null;
@@ -1685,6 +1748,39 @@ class InstanceManager extends EventEmitter {
         this._emitState(inst.config.id);
       }
     }
+  }
+
+  _clearCmdStopTimer(instId, cmdId) {
+    const key = `${instId}::${cmdId}`;
+    const timer = this.cmdStopTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.cmdStopTimers.delete(key);
+    }
+  }
+
+  _clearCmdStopTimersForInstance(instId) {
+    const prefix = instId ? `${instId}::` : '';
+    for (const [key, timer] of Array.from(this.cmdStopTimers.entries())) {
+      if (instId && !key.startsWith(prefix)) continue;
+      clearTimeout(timer);
+      this.cmdStopTimers.delete(key);
+    }
+  }
+
+  _markRunningCommandsExited(inst, status = 'exited') {
+    if (!inst || !inst.commands) return 0;
+    const now = Date.now();
+    let changed = 0;
+    for (const [cmdId, cmd] of inst.commands.entries()) {
+      if (!cmd || cmd.status !== 'running') continue;
+      this._clearCmdStopTimer(inst.config.id, cmdId);
+      this._flushCmdOutputEmit(inst.config.id, cmdId);
+      cmd.status = status;
+      cmd.endTime = cmd.endTime || now;
+      changed += 1;
+    }
+    return changed;
   }
 
   _applySnapshot(inst, msg) {
@@ -1700,6 +1796,48 @@ class InstanceManager extends EventEmitter {
           tools: Array.isArray(f.tools) ? f.tools : [],
           times: Array.isArray(f.times) ? f.times : [],
           isDir: Boolean(f.isDir)
+        });
+      }
+    }
+    if (Array.isArray(msg.commands)) {
+      const now = Date.now();
+      const snapshotById = new Map();
+      for (const c of msg.commands) {
+        if (!c || c.id === undefined || c.id === null) continue;
+        snapshotById.set(String(c.id), c);
+      }
+      // Reconcile any locally running command that is no longer running (or missing) in server snapshot.
+      for (const [cmdId, cmd] of inst.commands.entries()) {
+        if (!cmd || cmd.status !== 'running') continue;
+        const snap = snapshotById.get(cmdId);
+        if (!snap) {
+          this._clearCmdStopTimer(inst.config.id, cmdId);
+          this._flushCmdOutputEmit(inst.config.id, cmdId);
+          cmd.status = 'exited';
+          cmd.endTime = cmd.endTime || now;
+        } else if (snap.status && snap.status !== 'running') {
+          this._clearCmdStopTimer(inst.config.id, cmdId);
+          this._flushCmdOutputEmit(inst.config.id, cmdId);
+          cmd.status = snap.status;
+          cmd.code = snap.code !== undefined ? snap.code : cmd.code;
+          cmd.endTime = snap.endTime || now;
+        }
+      }
+      // Hydrate any server-tracked command not yet present locally.
+      for (const [cmdId, snap] of snapshotById.entries()) {
+        if (inst.commands.has(cmdId)) continue;
+        const output = Array.isArray(snap.lines) ? snap.lines.join('\n') : '';
+        inst.commands.set(cmdId, {
+          id: cmdId,
+          command: String(snap.command || ''),
+          cwd: String(snap.cwd || inst.config.projectDir),
+          pid: snap.pid || null,
+          background: Boolean(snap.background),
+          status: snap.status || 'exited',
+          startTime: snap.startTime || now,
+          endTime: snap.endTime || null,
+          code: snap.code !== undefined ? snap.code : null,
+          output: output.length > 60000 ? output.slice(-60000) : output
         });
       }
     }
@@ -1736,6 +1874,8 @@ class InstanceManager extends EventEmitter {
     inst.publicUrl = '';
     inst.tunnelActionUrl = '';
     inst.approvals = [];
+    this._markRunningCommandsExited(inst, 'stopped');
+    this._clearCmdStopTimersForInstance(id);
     this._clearCmdOutputBatchesForInstance(id);
     this._saveConversationsForInstance(inst, { immediate: true });
     this._pushLog(inst, 'system', 'info', 'Instance stopped.');
@@ -2893,26 +3033,116 @@ class InstanceManager extends EventEmitter {
 
   stopCommand(id, cmdId) {
     const inst = this.instances.get(id);
-    if (!inst || !inst.serverProcess) return false;
-    const cmd = inst.commands.get(String(cmdId));
-    try {
-      inst.serverProcess.send({ type: 'job-stop', id: String(cmdId) });
-      if (cmd) {
-        this._pushLog(inst, 'system', 'warn', `Requested stop for command "${cmd.command}" (${cmdId})`);
+    if (!inst) return false;
+    const key = String(cmdId);
+    const cmd = inst.commands.get(key);
+    if (!cmd && !inst.serverProcess) return false;
+
+    const finalizeStopped = (reasonNote = '') => {
+      this._clearCmdStopTimer(id, key);
+      this._flushCmdOutputEmit(id, key);
+      if (cmd && cmd.status === 'running') {
+        cmd.status = 'stopped';
+        cmd.endTime = Date.now();
+        if (reasonNote) {
+          this._pushLog(inst, 'system', 'warn', reasonNote);
+        }
+        this._emitState(id);
       }
-      return true;
-    } catch (e) {
-      return false;
+    };
+
+    let ipcSent = false;
+    if (inst.serverProcess && inst.serverProcess.connected) {
+      try {
+        inst.serverProcess.send({ type: 'job-stop', id: key });
+        ipcSent = true;
+      } catch (e) {}
     }
+
+    if (cmd) {
+      this._pushLog(inst, 'system', 'warn', `Requested stop for command "${cmd.command}" (${key})`);
+      if (cmd.status !== 'running') {
+        return true;
+      }
+      // If server IPC is unavailable or the tracked OS PID is already gone (e.g. after hibernate),
+      // transition out of running immediately instead of leaving the UI stuck.
+      if (!ipcSent) {
+        if (cmd.pid && isPidAlive(cmd.pid)) killPidTree(cmd.pid);
+        finalizeStopped(`Marked command "${cmd.command}" (${key}) as stopped (server disconnected).`);
+        return true;
+      }
+      if (cmd.pid && !isPidAlive(cmd.pid)) {
+        finalizeStopped(`Command "${cmd.command}" (${key}) process (PID ${cmd.pid}) was already gone; marked stopped.`);
+        return true;
+      }
+
+      // Safety fallback: if server fails to confirm exit within 2s, verify PID / force-kill & update UI.
+      this._clearCmdStopTimer(id, key);
+      const timer = setTimeout(() => {
+        this.cmdStopTimers.delete(`${id}::${key}`);
+        const liveCmd = inst.commands.get(key);
+        if (!liveCmd || liveCmd.status !== 'running') return;
+        if (liveCmd.pid && isPidAlive(liveCmd.pid)) {
+          killPidTree(liveCmd.pid);
+        }
+        finalizeStopped(`Force-cleared command "${liveCmd.command}" (${key}) after stop timeout.`);
+      }, 2000);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.cmdStopTimers.set(`${id}::${key}`, timer);
+    }
+
+    return ipcSent || Boolean(cmd);
   }
 
-  clearExitedCommands(id) {
+  reconcileCommands(id = null) {
+    const targets = id ? [this.instances.get(id)].filter(Boolean) : Array.from(this.instances.values());
+    let totalUpdated = 0;
+    const now = Date.now();
+    for (const inst of targets) {
+      let updated = 0;
+      const serverConnected = Boolean(inst.serverProcess && inst.serverProcess.connected && inst.serverStatus !== 'stopped');
+      if (serverConnected) {
+        try {
+          inst.serverProcess.send({ type: 'reconcile-jobs' });
+        } catch (e) {}
+      }
+      for (const [cmdId, cmd] of inst.commands.entries()) {
+        if (!cmd || cmd.status !== 'running') continue;
+        const deadLocalPid = Boolean(cmd.pid && !isPidAlive(cmd.pid));
+        if (!serverConnected || deadLocalPid) {
+          this._clearCmdStopTimer(inst.config.id, cmdId);
+          this._flushCmdOutputEmit(inst.config.id, cmdId);
+          cmd.status = 'exited';
+          cmd.endTime = cmd.endTime || now;
+          updated += 1;
+        }
+      }
+      if (updated > 0) {
+        this._pushLog(inst, 'system', 'info', `Reconciled ${updated} stale command${updated === 1 ? '' : 's'} after resume/check.`);
+        this._emitState(inst.config.id);
+        totalUpdated += updated;
+      }
+    }
+    return totalUpdated;
+  }
+
+  clearExitedCommands(id, opts = {}) {
     const inst = this.instances.get(id);
     if (!inst) return 0;
+    const folderFilter = typeof opts === 'string'
+      ? opts
+      : (opts && typeof opts.folder === 'string' ? opts.folder : '');
+    const folders = Array.isArray(inst.config.folders) && inst.config.folders.length
+      ? inst.config.folders
+      : [inst.config.projectDir];
     let removed = 0;
     for (const [cmdId, cmd] of Array.from(inst.commands.entries())) {
       if (cmd && cmd.status === 'running') continue;
+      if (folderFilter && !commandMatchesFolderFilter(cmd, folderFilter, folders, inst.config.projectDir)) {
+        continue;
+      }
       inst.commands.delete(cmdId);
+      this._clearCmdStopTimer(id, cmdId);
       const batchKey = `${id}::${cmdId}`;
       const batch = this.cmdOutputBatches.get(batchKey);
       if (batch) {
@@ -2929,6 +3159,7 @@ class InstanceManager extends EventEmitter {
 
   async shutdown() {
     this.isShuttingDown = true;
+    this._clearCmdStopTimersForInstance(null);
     this._clearCmdOutputBatchesForInstance(null);
     this._flushAllConversationSaves();
     const inflightGit = Array.from(this.gitStatusCache.values())

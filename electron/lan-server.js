@@ -599,8 +599,10 @@ function createLanControlServer({
         }
 
         if (method === 'POST' && rest === '/commands/clear-exited') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const folder = body && typeof body.folder === 'string' ? body.folder : '';
           const removed = typeof instanceManager.clearExitedCommands === 'function'
-            ? instanceManager.clearExitedCommands(instId)
+            ? instanceManager.clearExitedCommands(instId, folder ? { folder } : undefined)
             : 0;
           sendJson(res, 200, { ok: true, removed });
           return;

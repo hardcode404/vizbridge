@@ -1854,42 +1854,113 @@ function updateCmdLogModalIfOpen(inst) {
   el('btnCmdLogStop').classList.toggle('hidden', cmd.status !== 'running');
 }
 
+function normalizePathKey(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function resolveCommandOwnerFolder(inst, cmd) {
+  const folders = inst && Array.isArray(inst.folders) && inst.folders.length
+    ? inst.folders
+    : (inst && inst.projectDir ? [inst.projectDir] : []);
+  const normCwd = normalizePathKey(cmd && cmd.cwd);
+  if (!normCwd) return (inst && inst.projectDir) || folders[0] || '';
+  let best = '';
+  let bestLen = -1;
+  for (const f of folders) {
+    const nf = normalizePathKey(f);
+    if (!nf) continue;
+    if ((normCwd === nf || normCwd.startsWith(`${nf}/`)) && nf.length > bestLen) {
+      best = f;
+      bestLen = nf.length;
+    }
+  }
+  return best || (inst && inst.projectDir) || folders[0] || '';
+}
+
+function commandMatchesFolderFilter(inst, cmd, folderFilter = state.folderFilter) {
+  if (!folderFilter || String(folderFilter).toLowerCase() === 'all') return true;
+  const target = normalizePathKey(folderFilter);
+  if (!target) return true;
+  const owner = resolveCommandOwnerFolder(inst, cmd);
+  if (normalizePathKey(owner) === target) return true;
+  const normCwd = normalizePathKey(cmd && cmd.cwd);
+  return Boolean(normCwd && (normCwd === target || normCwd.startsWith(`${target}/`)));
+}
+
+function getFilteredCommands(inst) {
+  const all = inst && Array.isArray(inst.commands) ? inst.commands : [];
+  return all.filter((c) => commandMatchesFolderFilter(inst, c, state.folderFilter));
+}
+
 function renderCommandsTab(inst) {
   const list = el('commandsList');
-  const cmds = Array.isArray(inst.commands) ? inst.commands : [];
+  const allCmds = Array.isArray(inst.commands) ? inst.commands : [];
+  const cmds = getFilteredCommands(inst);
   const runningCount = cmds.filter((c) => c.status === 'running').length;
   const exitedCount = cmds.length - runningCount;
+  const totalExitedCount = allCmds.filter((c) => c.status !== 'running').length;
+  const isFolderFiltered = state.folderFilter !== 'all';
+  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir].filter(Boolean);
+  const showFolderTag = state.folderFilter === 'all' && folders.length > 1;
 
   const metaEl = el('commandsSummaryMeta');
   if (metaEl) {
-    metaEl.textContent = cmds.length ? `${runningCount} running · ${exitedCount} exited` : '';
+    const scopeSuffix = isFolderFiltered ? ` · ${folderLabel(state.folderFilter)}` : '';
+    metaEl.textContent = cmds.length
+      ? `${runningCount} running · ${exitedCount} exited${scopeSuffix}`
+      : (isFolderFiltered && allCmds.length ? `0 in ${folderLabel(state.folderFilter)}` : '');
   }
   const clearBtn = el('btnClearExitedCommands');
   if (clearBtn) {
     clearBtn.disabled = exitedCount === 0;
-    clearBtn.textContent = exitedCount > 0 ? `Clear Exited (${exitedCount})` : 'Clear Exited';
+    clearBtn.textContent = isFolderFiltered
+      ? (exitedCount > 0 ? `Clear Folder Exited (${exitedCount})` : 'Clear Folder Exited')
+      : (exitedCount > 0 ? `Clear Exited (${exitedCount})` : 'Clear Exited');
+    clearBtn.title = isFolderFiltered
+      ? `Clear exited commands in ${folderLabel(state.folderFilter)}`
+      : `Clear exited commands across all folders in ${inst.name}`;
+  }
+  const clearAllBtn = el('btnClearAllExitedCommands');
+  if (clearAllBtn) {
+    clearAllBtn.classList.toggle('hidden', !isFolderFiltered);
+    clearAllBtn.disabled = totalExitedCount === 0;
+    clearAllBtn.textContent = totalExitedCount > 0 ? `Clear All Exited (${totalExitedCount})` : 'Clear All Exited';
+    clearAllBtn.title = `Clear exited commands across all folders in ${inst.name}`;
   }
 
   list.innerHTML = '';
   if (!cmds.length) {
-    list.innerHTML = `
-      <div class="empty-inline">
-        <div style="font-size:13.5px; font-weight:600; color:var(--text); margin-bottom:4px;">No shell commands executed yet</div>
-        <div style="margin-bottom:12px;">Live shell output, exit codes, and stop controls appear here when your AI client runs commands.</div>
-        <span class="summary-badge approval mode-${inst.approvalMode}" style="cursor:default;">Approval Mode: ${escapeHtml(approvalLabel(inst.approvalMode))}</span>
-      </div>
-    `;
+    if (allCmds.length > 0 && state.folderFilter !== 'all') {
+      list.innerHTML = `
+        <div class="empty-inline">
+          <div style="font-size:13.5px; font-weight:600; color:var(--text); margin-bottom:4px;">No shell commands in ${escapeHtml(folderLabel(state.folderFilter))}</div>
+          <div>${allCmds.length} command${allCmds.length === 1 ? '' : 's'} recorded in other folders. Select <strong>All Folders</strong> in the sidebar to view all.</div>
+        </div>
+      `;
+    } else {
+      list.innerHTML = `
+        <div class="empty-inline">
+          <div style="font-size:13.5px; font-weight:600; color:var(--text); margin-bottom:4px;">No shell commands executed yet</div>
+          <div style="margin-bottom:12px;">Live shell output, exit codes, and stop controls appear here when your AI client runs commands.</div>
+          <span class="summary-badge approval mode-${inst.approvalMode}" style="cursor:default;">Approval Mode: ${escapeHtml(approvalLabel(inst.approvalMode))}</span>
+        </div>
+      `;
+    }
     updateCmdLogModalIfOpen(inst);
     return;
   }
   const sorted = [...cmds].sort((a, b) => ((b.status === 'running') - (a.status === 'running')) || ((b.startTime || 0) - (a.startTime || 0)));
   for (const cmd of sorted) {
     const isRunning = cmd.status === 'running';
+    const ownerFolder = resolveCommandOwnerFolder(inst, cmd);
+    const folderTagHtml = showFolderTag && ownerFolder
+      ? `<span class="folder-tag" title="${escapeHtml(cmd.cwd || ownerFolder)}">${escapeHtml(folderLabel(ownerFolder))}</span>`
+      : '';
     const row = document.createElement('div');
     row.className = `list-row${isRunning ? ' list-row-running' : ''}`;
     row.innerHTML = `
       <div class="row-left">
-        <div class="row-title">${isRunning ? '<span class="cmd-running-pill">RUNNING</span>' : ''}<code>${escapeHtml(cmd.command)}</code></div>
+        <div class="row-title">${isRunning ? '<span class="cmd-running-pill">RUNNING</span>' : ''}${folderTagHtml}<code>${escapeHtml(cmd.command)}</code></div>
         <div class="row-sub">Status: ${escapeHtml(cmd.status)} ${cmd.code !== null ? `(exit ${cmd.code})` : ''} &middot; ${formatTime(cmd.startTime)}</div>
       </div>
       <div class="inline-row">
@@ -2138,7 +2209,7 @@ function renderMainView() {
 
   const { convs } = getFilteredConversationsAndCheckpoints(inst);
   el('tabBadgeConversations').textContent = String(convs.length);
-  el('tabBadgeCommands').textContent = String(inst.commands.length);
+  el('tabBadgeCommands').textContent = String(getFilteredCommands(inst).length);
   el('tabBadgeLogs').textContent = String(inst.logs.length);
 }
 
@@ -2989,15 +3060,37 @@ if (el('btnClearExitedCommands')) {
   el('btnClearExitedCommands').onclick = async () => {
     const inst = getSelectedInstance();
     if (!inst) return;
+    const folderArg = state.folderFilter && state.folderFilter !== 'all' ? state.folderFilter : '';
+    const removed = await window.bridgeApi.clearExitedCommands(inst.id, folderArg);
+    if (removed > 0) {
+      for (const key of Array.from(state.cmdFullOutputCache.keys())) {
+        if (!key.startsWith(`${inst.id}::`)) continue;
+        const cmdId = key.slice(inst.id.length + 2);
+        const match = (inst.commands || []).find((c) => c.id === cmdId);
+        if (!match || (match.status !== 'running' && commandMatchesFolderFilter(inst, match, state.folderFilter))) {
+          state.cmdFullOutputCache.delete(key);
+        }
+      }
+      showToast(`Cleared ${removed} exited command${removed === 1 ? '' : 's'}`, 'info');
+    }
+  };
+}
+
+if (el('btnClearAllExitedCommands')) {
+  el('btnClearAllExitedCommands').onclick = async () => {
+    const inst = getSelectedInstance();
+    if (!inst) return;
     const removed = await window.bridgeApi.clearExitedCommands(inst.id);
     if (removed > 0) {
       for (const key of Array.from(state.cmdFullOutputCache.keys())) {
         if (!key.startsWith(`${inst.id}::`)) continue;
         const cmdId = key.slice(inst.id.length + 2);
-        const stillRunning = (inst.commands || []).some((c) => c.id === cmdId && c.status === 'running');
-        if (!stillRunning) state.cmdFullOutputCache.delete(key);
+        const match = (inst.commands || []).find((c) => c.id === cmdId);
+        if (!match || match.status !== 'running') {
+          state.cmdFullOutputCache.delete(key);
+        }
       }
-      showToast(`Cleared ${removed} exited command${removed === 1 ? '' : 's'}`, 'info');
+      showToast(`Cleared ${removed} exited command${removed === 1 ? '' : 's'} across instance`, 'info');
     }
   };
 }
