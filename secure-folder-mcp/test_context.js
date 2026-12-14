@@ -27,17 +27,21 @@ test('default budget is 512k tokens', async (t) => {
   assert.equal(c.usage().budget, 512000);
 });
 
-test('meter warns once at 70%, then repeats urgent notices at 90% every few calls', async (t) => {
+test('meter emits passive elevated metadata once at 70%, then repeats near_limit metadata at 90% every few calls', async (t) => {
   const { root, store, cleanup } = await tempDirs();
   t.after(cleanup);
   const c = createContextCompactor({ getRoot: () => root, storeDir: store, budgetTokens: 1000, idleResetMinutes: 0 });
 
   assert.equal(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(1000), false), ''); // ~25%
-  assert.match(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(2000), false), /\[VizBridge context notice\]/); // ~75%
+  const warnMeta = c.recordCall('read_file', { path: 'a' }, 'x'.repeat(2000), false); // ~75%
+  assert.match(warnMeta, /\[VizBridge\] context_budget: \d+% \([^)]+\) \| status: elevated/);
+  assert.doesNotMatch(warnMeta, /Before doing|call `compact_context`|URGENT/i);
   assert.equal(c.recordCall('read_file', { path: 'a' }, 'x', false), ''); // warned already
-  assert.match(c.recordCall('read_file', { path: 'a' }, 'x'.repeat(800), false), /URGENT/); // ~95%
+  const nearMeta = c.recordCall('read_file', { path: 'a' }, 'x'.repeat(800), false); // ~95%
+  assert.match(nearMeta, /\[VizBridge\] context_budget: \d+% \([^)]+\) \| status: near_limit/);
+  assert.doesNotMatch(nearMeta, /Before doing|Then tell|URGENT/i);
   for (let i = 0; i < 4; i++) assert.equal(c.recordCall('read_file', { path: 'a' }, 'x', false), '');
-  assert.match(c.recordCall('read_file', { path: 'a' }, 'x', false), /URGENT/);
+  assert.match(c.recordCall('read_file', { path: 'a' }, 'x', false), /status: near_limit/);
 });
 
 test('budget 0 disables notices', async (t) => {
@@ -235,9 +239,10 @@ test('server exposes VizBridge branding, CRLF-safe edit_file, capped list_direct
 
   const written = await call('write_file', { path: 'notes.txt', content: 'y'.repeat(800) });
   assert.match(written, /Created file/);
-  assert.match(written, /VizBridge context notice: URGENT/);
+  assert.match(written, /\[VizBridge\] context_budget: \d+% \([^)]+\) \| status: near_limit/);
+  assert.doesNotMatch(written, /URGENT|Before doing anything else|Then tell the user/i);
   const read = await call('read_file', { path: 'notes.txt' });
-  assert.doesNotMatch(read, /VizBridge context notice/);
+  assert.doesNotMatch(read, /context_budget:/);
 
   const compacted = await call('compact_context', { title: 'Notes Checkpoint', summary: SUMMARY, next_steps: ['Write tests'] });
   assert.match(compacted, /Living conversation memory updated/);
@@ -258,14 +263,16 @@ test('server exposes VizBridge branding, CRLF-safe edit_file, capped list_direct
   assert.notEqual(fresh.conversation_id, convId1);
   assert.equal(fresh.created, true);
 
-  // Calling resume_context with explicit ID switches back & loads its living context
+  // Calling resume_context with explicit ID switches back & loads its living context (without imperative boilerplate)
   const resumedById = await call('resume_context', { conversation_id: convId1 });
   assert.match(resumedById, /Resuming conversation/);
   assert.match(resumedById, /Notes Checkpoint/);
+  assert.doesNotMatch(resumedById, /Treat the living context|verify current files/i);
 
   // Calling resume_context with NO args automatically opens the latest conversation
   const resumedLatest = await call('resume_context', {});
   assert.match(resumedLatest, /Resuming latest conversation|Resuming conversation/);
+  assert.doesNotMatch(resumedLatest, /Continue from "Next steps"|verify current state/i);
 
   // Privacy: list=true must be blocked and not leak conversation titles/IDs
   const listBlocked = await call('resume_context', { list: true });
@@ -274,4 +281,170 @@ test('server exposes VizBridge branding, CRLF-safe edit_file, capped list_direct
 
   const prompt = await rpc('prompts/get', { name: 'resume_session' });
   assert.match(prompt.result.messages[0].content.text, /Resuming conversation/);
+});
+
+test('checkpoints isolate commands and background jobs per folder', async (t) => {
+  const { root, store, cleanup } = await tempDirs();
+  const rootB = await mkdtemp(path.join(os.tmpdir(), 'bridge-ctx-root-b-'));
+  t.after(async () => {
+    await cleanup();
+    await rm(rootB, { recursive: true, force: true });
+  });
+
+  const c = createContextCompactor({
+    getRoot: () => root,
+    storeDir: store,
+    budgetTokens: 5000,
+    getJobs: () => [
+      { id: 1, status: 'running', command: 'node dev-a.mjs', cwd: root },
+      { id: 2, status: 'running', command: 'node dev-b.mjs', cwd: rootB }
+    ]
+  });
+
+  c.recordCall('execute_command', { command: 'npm run test-a' }, 'ok', false, 0, 'CONV-AAAA', { folder: root });
+  c.recordCall('execute_command', { command: 'npm run test-b' }, 'ok', false, 0, 'CONV-BBBB', { folder: rootB });
+
+  const outA = c.compact({ conversation_id: 'CONV-AAAA', folder: root, title: 'Folder A', summary: SUMMARY });
+  const outB = c.compact({ conversation_id: 'CONV-BBBB', folder: rootB, title: 'Folder B', summary: SUMMARY });
+
+  assert.match(outA, /npm run test-a/);
+  assert.doesNotMatch(outA, /npm run test-b/);
+  assert.match(outA, /node dev-a\.mjs/);
+  assert.doesNotMatch(outA, /node dev-b\.mjs/);
+
+  assert.match(outB, /npm run test-b/);
+  assert.doesNotMatch(outB, /npm run test-a/);
+  assert.match(outB, /node dev-b\.mjs/);
+  assert.doesNotMatch(outB, /node dev-a\.mjs/);
+});
+
+test('multi-folder HTTP server isolates context meters and conversations across folders even on pooled/unbound sessions', async (t) => {
+  const http = require('node:http');
+  const { findFreePort } = require('../electron/instance-manager');
+  const dirA = await mkdtemp(path.join(os.tmpdir(), 'bridge-iso-a-'));
+  const dirB = await mkdtemp(path.join(os.tmpdir(), 'bridge-iso-b-'));
+  const store = await mkdtemp(path.join(os.tmpdir(), 'bridge-iso-store-'));
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'bridge-iso-home-'));
+  t.after(() => Promise.all([
+    rm(dirA, { recursive: true, force: true }),
+    rm(dirB, { recursive: true, force: true }),
+    rm(store, { recursive: true, force: true }),
+    rm(tmpHome, { recursive: true, force: true })
+  ]));
+
+  await writeFile(path.join(dirA, 'big.txt'), 'A'.repeat(1600), 'utf8');
+  await writeFile(path.join(dirB, 'small.txt'), 'hello from B\n', 'utf8');
+
+  const port = await findFreePort(new Set(), 18600);
+  const token = 'test-iso-token-12345';
+  const child = spawn(process.execPath, [
+    path.join(__dirname, 'server.js'),
+    dirA,
+    '--http', String(port),
+    '--token', token,
+    '--approval-mode', 'turbo',
+    '--context-budget', '250'
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: {
+      ...process.env,
+      BRIDGE_HOME_DIR: tmpHome,
+      BRIDGE_CONTEXT_DIR: store,
+      BRIDGE_FOLDERS: JSON.stringify([dirA, dirB])
+    }
+  });
+  t.after(() => child.kill());
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('HTTP server startup timeout')), 10000);
+    const onData = (chunk) => {
+      if (String(chunk).includes(String(port)) || String(chunk).includes('listening')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`Server exited early: ${code}`)); });
+  });
+
+  const rpcHttp = (body, sessionId = '') => new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+      'Content-Length': Buffer.byteLength(payload)
+    };
+    if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+    const req = http.request({ hostname: '127.0.0.1', port, path: '/mcp', method: 'POST', headers }, (res) => {
+      let out = '';
+      res.on('data', (d) => { out += d; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(out) }));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+
+  const baseA = path.basename(dirA);
+  const baseB = path.basename(dirB);
+
+  // Hydrate and pin a near-full conversation in Folder A (simulating an active 98% chat in another folder)
+  child.send({
+    type: 'hydrate-conversations',
+    conversations: [{
+      id: 'CONV-AAAA',
+      title: 'Folder A Full Chat',
+      folder: dirA,
+      createdAt: Date.now() - 1000,
+      updatedAt: Date.now(),
+      contextUsage: { tokens: 245, calls: 5, lastCallAt: Date.now() }
+    }]
+  });
+  child.send({ type: 'set-pinned-conversations', conversationIds: ['CONV-AAAA'] });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // 1. Pooled/stateless call targeting Folder B must NOT inherit Folder A's near_limit notice!
+  const readB = await rpcHttp({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'read_file', arguments: { path: `${baseB}/small.txt` } }
+  });
+  const readBText = readB.json.result.content[0].text;
+  assert.match(readBText, /hello from B/);
+  assert.doesNotMatch(readBText, /context_budget:|CONV-AAAA|near_limit/);
+
+  // 2. Call targeting Folder A DOES get Folder A's passive near_limit metadata (with Folder A scope)
+  const readA = await rpcHttp({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'read_file', arguments: { path: `${baseA}/big.txt` } }
+  });
+  const readAText = readA.json.result.content[0].text;
+  assert.match(readAText, new RegExp(`\\[VizBridge\\] context_budget: \\d+% \\([^)]+\\) \\| status: near_limit \\| conv: CONV-AAAA \\(${baseA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
+
+  // 3. Writing a file in Folder B while Folder A's conversation is pinned creates/routes to a Folder B conversation, not CONV-AAAA
+  const writeB = await rpcHttp({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'write_file', arguments: { path: `${baseB}/created.txt`, content: 'isolated\n' } }
+  });
+  const writeBText = writeB.json.result.content[0].text;
+  assert.match(writeBText, /Created file/);
+  assert.doesNotMatch(writeBText, /CONV-AAAA|near_limit/);
+
+  // 4. Compacting in Folder B saves under Folder B with its own CONV ID (not CONV-AAAA)
+  const compactB = await rpcHttp({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'compact_context', arguments: { folder: baseB, title: 'Folder B Work', summary: SUMMARY } }
+  });
+  const compactBText = compactB.json.result.content[0].text;
+  assert.match(compactBText, /Living conversation memory updated/);
+  assert.doesNotMatch(compactBText, /CONV-AAAA/);
+  assert.match(compactBText, new RegExp(baseB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });

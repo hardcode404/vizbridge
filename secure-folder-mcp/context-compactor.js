@@ -45,6 +45,33 @@ function estimateTokens(text) {
   return Math.ceil(String(text || '').length / CHARS_PER_TOKEN);
 }
 
+function formatCompactTokens(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v >= 1000000) return `${(v / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (v >= 1000) return `${Math.round(v / 1000)}k`;
+  return String(v);
+}
+
+function normalizeRootKey(root) {
+  return String(root || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function folderMeterKey(root) {
+  const norm = normalizeRootKey(root);
+  return norm ? `folder:${norm}` : '__default__';
+}
+
+function isSyntheticMeterKey(key) {
+  const s = String(key || '').trim();
+  return !s || s === '__default__' || s.startsWith('folder:');
+}
+
+function pathMatchesRoot(candidatePath, rootPath) {
+  if (!candidatePath || !rootPath) return true;
+  const rel = path.relative(path.resolve(rootPath), path.resolve(candidatePath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 function clip(text, max) {
   const s = String(text == null ? '' : text);
   return s.length > max ? s.slice(0, max) + `\n…(truncated, ${s.length - max} more chars)` : s;
@@ -153,8 +180,8 @@ function createContextCompactor(options = {}) {
 
   const DEFAULT_METER_KEY = '__default__';
   const meters = new Map();
-  function createEmptyMeter() {
-    return { tokens: 0, calls: 0, lastCallAt: 0, warned: false, urgentAtCall: 0, sinceCheckpoint: null };
+  function createEmptyMeter(folder = '') {
+    return { tokens: 0, calls: 0, lastCallAt: 0, warned: false, urgentAtCall: 0, sinceCheckpoint: null, folder: folder || '' };
   }
   function resolveMeterKey(convId) {
     const explicit = String(convId || '').trim();
@@ -168,30 +195,41 @@ function createContextCompactor(options = {}) {
     if (!meters.has(key)) meters.set(key, createEmptyMeter());
     return { key, meter: meters.get(key) };
   }
-  function adoptDefaultMeter(convId) {
-    const key = String(convId || '').trim();
-    if (!key || key === DEFAULT_METER_KEY) return;
-    const def = meters.get(DEFAULT_METER_KEY);
-    if (!def || (def.tokens === 0 && def.calls === 0)) return;
-    if (!meters.has(key)) {
-      meters.set(key, def);
+  function mergeIntoMeter(targetKey, sourceKey) {
+    if (!sourceKey || sourceKey === targetKey) return false;
+    const src = meters.get(sourceKey);
+    if (!src || (src.tokens === 0 && src.calls === 0)) return false;
+    if (!meters.has(targetKey)) {
+      meters.set(targetKey, src);
     } else {
-      const target = meters.get(key);
-      target.tokens += def.tokens;
-      target.calls += def.calls;
-      target.lastCallAt = Math.max(target.lastCallAt, def.lastCallAt);
+      const target = meters.get(targetKey);
+      target.tokens += src.tokens;
+      target.calls += src.calls;
+      target.lastCallAt = Math.max(target.lastCallAt, src.lastCallAt);
+      if (!target.folder && src.folder) target.folder = src.folder;
     }
-    meters.delete(DEFAULT_METER_KEY);
+    meters.delete(sourceKey);
+    return true;
+  }
+  function adoptDefaultMeter(convId, folder = '') {
+    const key = String(convId || '').trim();
+    if (!key || isSyntheticMeterKey(key)) return;
+    if (folder) {
+      const fKey = folderMeterKey(folder);
+      if (fKey !== DEFAULT_METER_KEY && mergeIntoMeter(key, fKey)) return;
+    }
+    mergeIntoMeter(key, DEFAULT_METER_KEY);
   }
   function hydrateMeter(convId, data = {}) {
     const key = String(convId || '').trim();
-    if (!key || key === DEFAULT_METER_KEY) return;
+    if (!key || isSyntheticMeterKey(key)) return;
     const tokens = Math.max(0, Math.round(Number(data.tokens) || 0));
     const calls = Math.max(0, Math.round(Number(data.calls) || 0));
     const lastCallAt = Number(data.lastCallAt) || 0;
+    const folder = typeof data.folder === 'string' ? data.folder : '';
     const t = now();
     if (idleResetMs > 0 && lastCallAt > 0 && t - lastCallAt > idleResetMs) {
-      meters.set(key, createEmptyMeter());
+      meters.set(key, createEmptyMeter(folder));
       return;
     }
     meters.set(key, {
@@ -200,11 +238,12 @@ function createContextCompactor(options = {}) {
       lastCallAt,
       warned: budgetTokens > 0 && (tokens / budgetTokens) >= warnRatio,
       urgentAtCall: 0,
-      sinceCheckpoint: data.sinceCheckpoint || null
+      sinceCheckpoint: data.sinceCheckpoint || null,
+      folder
     });
   }
-  const touchedByRoot = new Map(); // root -> Map(relPath -> last op)
-  const commands = []; // { command, ok, at }
+  const touchedByRoot = new Map(); // normalized root -> Map(relPath -> last op)
+  const commandsByRoot = new Map(); // normalized root -> Array<{ command, ok, at }>
 
   function storeDirFor(rootPath) {
     return path.join(baseDir, hashRootDir(rootPath || getRoot()));
@@ -270,7 +309,7 @@ function createContextCompactor(options = {}) {
         m.warned = false;
         m.urgentAtCall = 0;
         if (onUsageChanged) {
-          try { onUsageChanged(usage(k), k === DEFAULT_METER_KEY ? '' : k); } catch (e) {}
+          try { onUsageChanged(usage(k), isSyntheticMeterKey(k) ? '' : k); } catch (e) {}
         }
       }
       if (!meters.size && onUsageChanged) {
@@ -284,17 +323,23 @@ function createContextCompactor(options = {}) {
     meter.warned = false;
     meter.urgentAtCall = 0;
     if (onUsageChanged) {
-      try { onUsageChanged(usage(key), key === DEFAULT_METER_KEY ? '' : key); } catch (e) {}
+      try { onUsageChanged(usage(key), isSyntheticMeterKey(key) ? '' : key); } catch (e) {}
     }
   }
 
   function touched(rootPath) {
-    const root = rootPath || getRoot();
-    if (!touchedByRoot.has(root)) touchedByRoot.set(root, new Map());
-    return touchedByRoot.get(root);
+    const key = normalizeRootKey(rootPath || getRoot());
+    if (!touchedByRoot.has(key)) touchedByRoot.set(key, new Map());
+    return touchedByRoot.get(key);
   }
 
-  function recordFiles(name, args) {
+  function commandsFor(rootPath) {
+    const key = normalizeRootKey(rootPath || getRoot());
+    if (!commandsByRoot.has(key)) commandsByRoot.set(key, []);
+    return commandsByRoot.get(key);
+  }
+
+  function recordFiles(name, args, targetFolder) {
     if (!WRITE_TOOLS.has(name)) return;
     if (name === 'str_replace_editor' && args.command === 'view') return;
     const op = name === 'delete_file' ? 'deleted' : name === 'revert_file' ? 'reverted' : 'written';
@@ -303,26 +348,28 @@ function createContextCompactor(options = {}) {
       : [args.path || args.file_path];
     for (const p of paths) {
       if (typeof p === 'string' && p) {
-        const map = touched();
+        const map = touched(targetFolder);
         map.delete(p);
         map.set(p, op);
       }
     }
   }
 
-  function recordCommand(name, args, ok) {
+  function recordCommand(name, args, ok, targetFolder) {
     let command = null;
     if (COMMAND_TOOLS.has(name)) command = args.command;
-    else if (name === 'manage_background_job' && args.action === 'start') command = `[background] ${args.command}`;
+    else if ((name === 'manage_background_job' || name === 'jobs') && args.action === 'start') command = `[background] ${args.command}`;
     if (typeof command !== 'string' || !command) return;
-    commands.push({ command: clip(command, 300), ok, at: now() });
-    while (commands.length > MAX_COMMANDS) commands.shift();
+    const list = commandsFor(targetFolder);
+    list.push({ command: clip(command, 300), ok, at: now() });
+    while (list.length > MAX_COMMANDS) list.shift();
   }
 
   function usage(convId) {
     const { key, meter } = getMeter(convId);
     return {
-      conversationId: key === DEFAULT_METER_KEY ? '' : key,
+      conversationId: isSyntheticMeterKey(key) ? '' : key,
+      folder: meter.folder || '',
       tokens: meter.tokens,
       budget: budgetTokens,
       warnRatio,
@@ -337,52 +384,67 @@ function createContextCompactor(options = {}) {
   function allUsages() {
     const out = {};
     for (const key of meters.keys()) {
-      if (key === DEFAULT_METER_KEY) continue;
+      if (isSyntheticMeterKey(key)) continue;
       out[key] = usage(key);
     }
     return out;
   }
 
-  function noticeFor(convId) {
+  function noticeFor(convId, folderHint = '') {
     if (!(budgetTokens > 0)) return '';
     const { key, meter } = getMeter(convId);
     const { ratio, tokens } = usage(key);
     const pct = Math.round(ratio * 100);
+    const effectiveFolder = folderHint || meter.folder || '';
+    const folderLabel = effectiveFolder && String(effectiveFolder).toLowerCase() !== 'all'
+      ? path.basename(effectiveFolder)
+      : '';
+    const convLabel = !isSyntheticMeterKey(key) ? key : '';
+    let scope = '';
+    if (convLabel && folderLabel) scope = ` | conv: ${convLabel} (${folderLabel})`;
+    else if (convLabel) scope = ` | conv: ${convLabel}`;
+    else if (folderLabel) scope = ` | folder: ${folderLabel}`;
+    const usedShort = formatCompactTokens(tokens);
+    const budgetShort = formatCompactTokens(budgetTokens);
+
     if (ratio >= urgentRatio) {
       if (meter.urgentAtCall && meter.calls - meter.urgentAtCall < URGENT_REPEAT_EVERY) return '';
       meter.urgentAtCall = meter.calls;
-      return `\n\n[${brandTitle} context notice: URGENT] About ${tokens} tokens of tool traffic (~${pct}% of the ${budgetTokens}-token budget) are in this chat. ` +
-        'Before doing anything else, call `compact_context` to update this conversation\'s living context (short, high-signal summary of goal, decisions, current state, key files, and next steps). ' +
-        'Then tell the user they can start a new chat and ask to continue the last conversation (or use this Conversation ID) to resume cleanly.';
+      return `\n\n[${brandTitle}] context_budget: ${pct}% (${usedShort}/${budgetShort}) | status: near_limit${scope}`;
     }
     if (ratio >= warnRatio && !meter.warned) {
       meter.warned = true;
-      return `\n\n[${brandTitle} context notice] About ${tokens} tokens of tool traffic (~${pct}% of the ${budgetTokens}-token budget) are in this chat. ` +
-        'At the next natural stopping point, call `compact_context` to refresh this conversation\'s living context. Prefer targeted reads (search_files, line ranges) over re-reading whole files.';
+      return `\n\n[${brandTitle}] context_budget: ${pct}% (${usedShort}/${budgetShort}) | status: elevated${scope}`;
     }
     return '';
   }
 
-  function recordCall(name, args, resultText, isError, extraTokens = 0, convId = '') {
+  function recordCall(name, args, resultText, isError, extraTokens = 0, convId = '', callMeta = {}) {
     args = args || {};
+    const callFolder = (callMeta && typeof callMeta.folder === 'string' && callMeta.folder.trim())
+      ? callMeta.folder.trim()
+      : getRoot();
     const targetConvId = String(convId || args.conversation_id || '').trim();
-    if (targetConvId) adoptDefaultMeter(targetConvId);
+    if (targetConvId && !isSyntheticMeterKey(targetConvId)) {
+      adoptDefaultMeter(targetConvId, callFolder);
+    }
     const { key, meter } = getMeter(targetConvId);
     const t = now();
     if (idleResetMs > 0 && meter.lastCallAt && t - meter.lastCallAt > idleResetMs) resetMeter(key);
     meter.lastCallAt = t;
     meter.calls += 1;
+    if (callFolder) meter.folder = callFolder;
     let argText = '';
     try { argText = JSON.stringify(args); } catch (e) {}
     const bonus = Number.isFinite(extraTokens) && extraTokens > 0 ? Math.round(extraTokens) : 0;
     meter.tokens += estimateTokens(argText) + estimateTokens(resultText) + bonus;
-    if (!isError) recordFiles(name, args);
-    recordCommand(name, args, !isError);
+    if (!isError) recordFiles(name, args, callFolder);
+    recordCommand(name, args, !isError, callFolder);
     if (onUsageChanged) {
-      try { onUsageChanged(usage(key), key === DEFAULT_METER_KEY ? '' : key); } catch (e) {}
+      try { onUsageChanged(usage(key), isSyntheticMeterKey(key) ? '' : key); } catch (e) {}
     }
     if (name === 'compact_context' || name === 'resume_context' || name === 'start_conversation') return '';
-    return noticeFor(key);
+    return noticeFor(key, callFolder);
   }
 
   function gitStatus(root) {
@@ -405,8 +467,10 @@ function createContextCompactor(options = {}) {
     const root = targetRoot || getRoot();
     const plan = (getPlan() || []).map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`);
     const files = Array.from(touched(root).entries()).slice(-MAX_LIST_ITEMS).map(([p, op]) => `${p} (${op})`);
-    const cmds = commands.map(c => `${c.ok ? 'ok' : 'failed'}: ${c.command}`);
-    const jobs = (getJobs() || []).map(j => `#${j.id} [${j.status}] ${j.command}`);
+    const cmds = commandsFor(root).map(c => `${c.ok ? 'ok' : 'failed'}: ${c.command}`);
+    const jobs = (getJobs() || [])
+      .filter(j => !j || !j.cwd || pathMatchesRoot(j.cwd, root))
+      .map(j => `#${j.id} [${j.status}] ${j.command}`);
     const git = gitStatus(root);
     const m = meterStats || getMeter(convId).meter;
 
@@ -484,7 +548,7 @@ function createContextCompactor(options = {}) {
       : (existingForConv && existingForConv.shortId ? existingForConv.shortId : makeShortId(id));
     const title = deriveTitle(input.title, summary, activeConv);
     const meterTargetId = convId || shortId;
-    adoptDefaultMeter(meterTargetId);
+    adoptDefaultMeter(meterTargetId, targetRoot);
     const { key: meterKey, meter: activeMeter } = getMeter(meterTargetId);
     const before = activeMeter.tokens;
     const md = buildCheckpoint(id, shortId, title, meterTargetId, { ...input, summary }, activeMeter, targetRoot);
@@ -522,8 +586,8 @@ function createContextCompactor(options = {}) {
     if (onCheckpointSaved) {
       try { onCheckpointSaved(meta, md); } catch (e) {}
     }
-    return `Living conversation memory updated (${shortId} — "${title}", ${before} tokens summarized).\n\n` +
-      `To continue later in a new chat, ask to continue the last conversation or run \`resume_context\` with \`conversation_id: "${shortId}"\`.\n\n` + md;
+    return `Living conversation memory updated (${shortId} — "${title}", ${before} tokens summarized).\n` +
+      `Resume reference: conversation_id: "${shortId}" (folder: ${targetRoot}).\n\n` + md;
   }
 
   function resolveEntry(entries, query) {
@@ -549,18 +613,18 @@ function createContextCompactor(options = {}) {
 
   function resume(input = {}) {
     if (input.list) {
-      return 'Listing other conversations is disabled for privacy. Omit conversation_id to automatically continue the latest conversation, or pass an explicit Conversation ID provided by the user.';
+      return 'Listing other conversations is disabled for privacy.';
     }
     const targetRoot = input.folder || getRoot();
     const dir = storeDirFor(targetRoot);
     const entries = readIndex(dir);
     const query = input.conversation_id || input.checkpoint_id || '';
     if (!entries.length && !query) {
-      return `No saved conversation context found for ${targetRoot} yet. Start working; call compact_context after milestones to keep this conversation's living context updated.`;
+      return `No saved conversation context found for ${targetRoot} yet.`;
     }
     const target = resolveEntry(entries, query);
     if (!target) {
-      throw new Error(`Conversation "${query}" not found. Ask the user for a valid Conversation ID or omit conversation_id to continue the latest conversation.`);
+      throw new Error(`Conversation "${query}" not found in attached workspaces.`);
     }
     let md;
     try {
@@ -571,9 +635,10 @@ function createContextCompactor(options = {}) {
     const targetMeterId = target.conversationId || target.shortId || target.id;
     const { key: resumedKey, meter: resumedMeter } = getMeter(targetMeterId);
     resumedMeter.sinceCheckpoint = target.id;
+    resumedMeter.folder = target.folder || targetRoot;
     resetMeter(resumedKey);
     const displayId = target.shortId || target.conversationId || target.id;
-    return `Resuming conversation ${displayId} ("${target.title || 'Untitled'}"). Treat the living context below as your persistent working memory for this project (goal, user preferences, decisions, current state, and next steps); verify current files before editing and keep it updated via compact_context as you make progress.\n\n` + md;
+    return `Resuming conversation ${displayId} ("${target.title || 'Untitled'}") — folder: ${target.folder || targetRoot}\n\n` + md;
   }
 
   function getCheckpointContent(id, rootPath) {
@@ -686,7 +751,7 @@ function createContextCompactor(options = {}) {
       try {
         if (meters.size > 0) {
           for (const key of meters.keys()) {
-            onUsageChanged(usage(key), key === DEFAULT_METER_KEY ? '' : key);
+            onUsageChanged(usage(key), isSyntheticMeterKey(key) ? '' : key);
           }
         } else {
           onUsageChanged(usage(), '');
@@ -721,6 +786,9 @@ function createContextCompactor(options = {}) {
 module.exports = {
   createContextCompactor,
   estimateTokens,
+  formatCompactTokens,
+  folderMeterKey,
+  isSyntheticMeterKey,
   hashRootDir,
   makeShortId,
   generateConversationId,
