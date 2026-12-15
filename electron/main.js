@@ -263,6 +263,10 @@ function registerIpcHandlers() {
     return instanceManager.removeFolderFromInstance(id, folderPath);
   });
 
+  ipcMain.handle('bridge:set-folder-enabled', (_event, { id, folderPath, enabled }) => {
+    return instanceManager.setFolderEnabled(id, folderPath, enabled);
+  });
+
   ipcMain.handle('bridge:set-active-folder', (_event, { id, folderPath }) => {
     return instanceManager.setActiveFolder(id, folderPath);
   });

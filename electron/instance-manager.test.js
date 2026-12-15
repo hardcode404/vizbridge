@@ -574,3 +574,69 @@ test('InstanceManager storage hygiene: slimmed archives, snapshot cleanup on arc
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('InstanceManager setFolderEnabled disables/re-enables folders, enforces >=1 active folder, updates live IPC, and persists', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-folder-toggle-home-'));
+  const f1 = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-folder-toggle-a-'));
+  const f2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-folder-toggle-b-'));
+  const f3 = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-folder-toggle-c-'));
+
+  try {
+    const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const inst = await manager.addInstance({
+      name: 'MultiFolder Toggle',
+      folders: [f1, f2, f3],
+      autoStart: false
+    });
+    const rt = manager.instances.get(inst.id);
+    const ipcMessages = [];
+    rt.serverProcess = { send: (msg) => ipcMessages.push(msg) };
+
+    const p1 = path.resolve(f1);
+    const p2 = path.resolve(f2);
+    const p3 = path.resolve(f3);
+
+    // 1. Disabling primary folder shifts projectDir to next active folder and excludes it from update-folders IPC
+    const afterDis1 = manager.setFolderEnabled(inst.id, p1, false);
+    assert.deepEqual(afterDis1.disabledFolders, [p1]);
+    assert.equal(afterDis1.projectDir, p2);
+    assert.equal(ipcMessages.length, 1);
+    assert.equal(ipcMessages[0].type, 'update-folders');
+    assert.deepEqual(ipcMessages[0].folders, [p2, p3]);
+    assert.equal(ipcMessages[0].activeFolder, p2);
+    assert.equal(ipcMessages[0].forceActive, true);
+
+    // 2. Disabling second folder leaves only p3 active; attempting to disable the last active folder throws
+    const afterDis2 = manager.setFolderEnabled(inst.id, p2, false);
+    assert.deepEqual(afterDis2.disabledFolders, [p1, p2]);
+    assert.equal(afterDis2.projectDir, p3);
+    assert.throws(
+      () => manager.setFolderEnabled(inst.id, p3, false),
+      /at least one workspace folder must remain enabled/i
+    );
+
+    // 3. Disabled state persists across reload
+    await manager.shutdown();
+    const reloaded = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const reloadedInst = reloaded.getInstance(inst.id);
+    assert.deepEqual(reloadedInst.disabledFolders, [p1, p2]);
+    assert.equal(reloadedInst.projectDir, p3);
+
+    // 4. Removing the only active folder (p3) automatically re-enables the first remaining folder (p1)
+    const afterRemoveActive = reloaded.removeFolderFromInstance(inst.id, p3);
+    assert.deepEqual(afterRemoveActive.folders, [p1, p2]);
+    assert.deepEqual(afterRemoveActive.disabledFolders, [p2]);
+    assert.equal(afterRemoveActive.projectDir, p1);
+
+    // 5. Re-enabling p2 restores it to active folders
+    const afterReEnable = reloaded.setFolderEnabled(inst.id, p2, true);
+    assert.deepEqual(afterReEnable.disabledFolders, []);
+
+    await reloaded.shutdown();
+  } finally {
+    fs.rmSync(f1, { recursive: true, force: true });
+    fs.rmSync(f2, { recursive: true, force: true });
+    fs.rmSync(f3, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

@@ -285,6 +285,193 @@ function toggleRightSidebar(force) {
 
 function closeAllDropdowns() {
   document.querySelectorAll('.dropdown-menu').forEach((m) => m.classList.add('hidden'));
+  const ctx = el('folderContextMenu');
+  if (ctx) ctx.classList.add('hidden');
+}
+
+function getDisabledFoldersSet(inst) {
+  const set = new Set();
+  if (inst && Array.isArray(inst.disabledFolders)) {
+    for (const f of inst.disabledFolders) {
+      if (f) set.add(String(f).toLowerCase());
+    }
+  }
+  return set;
+}
+
+function getSortedFoldersForInstance(inst) {
+  const raw = inst && Array.isArray(inst.folders) && inst.folders.length
+    ? inst.folders
+    : (inst && inst.projectDir ? [inst.projectDir] : []);
+  const disabledSet = getDisabledFoldersSet(inst);
+  const activeFolders = [];
+  const disabledFolders = [];
+  for (const f of raw) {
+    if (disabledSet.has(String(f).toLowerCase())) disabledFolders.push(f);
+    else activeFolders.push(f);
+  }
+  return {
+    ordered: [...activeFolders, ...disabledFolders],
+    activeFolders,
+    disabledFolders,
+    disabledSet
+  };
+}
+
+function openFolderContextMenu(inst, folder, trigger) {
+  const menu = el('folderContextMenu');
+  if (!menu || !inst || !folder) return;
+  closeAllDropdowns();
+
+  const { ordered, activeFolders, disabledSet } = getSortedFoldersForInstance(inst);
+  const lower = String(folder).toLowerCase();
+  const isDisabled = disabledSet.has(lower);
+  const isPrimary = String(inst.projectDir || '').toLowerCase() === lower;
+  const canDisable = isDisabled || activeFolders.length > 1;
+  const canRemove = ordered.length > 1;
+  const label = folderLabel(folder);
+
+  menu.innerHTML = `
+    <div class="context-menu-header" title="${escapeHtml(folder)}">
+      <span class="context-menu-title">${escapeHtml(label)}</span>
+      <span class="context-menu-status ${isDisabled ? 'off' : 'on'}">${isDisabled ? 'Disabled' : 'Active'}</span>
+    </div>
+    <button type="button" class="context-menu-item act-f-conv">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path><line x1="12" y1="8" x2="12" y2="14"></line><line x1="9" y1="11" x2="15" y2="11"></line></svg>
+      <span>New Conversation…</span>
+    </button>
+    <button type="button" class="context-menu-item act-f-rule">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>
+      <span>Create / Edit Rule…</span>
+    </button>
+    <button type="button" class="context-menu-item act-f-instr">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+      <span>New Instruction…</span>
+    </button>
+    <div class="context-menu-sep"></div>
+    <button type="button" class="context-menu-item act-f-explorer">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      <span>Open in Explorer</span>
+    </button>
+    <button type="button" class="context-menu-item act-f-vscode">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+      <span>Open in VS Code</span>
+    </button>
+    <button type="button" class="context-menu-item act-f-term">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
+      <span>Open Terminal Here</span>
+    </button>
+    <button type="button" class="context-menu-item act-f-copy">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+      <span>Copy Folder Path</span>
+    </button>
+    <div class="context-menu-sep"></div>
+    <button type="button" class="context-menu-item act-f-primary" ${isPrimary && !isDisabled ? 'disabled title="Already the primary workspace root"' : ''}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><polyline points="9 12 11 14 15 10"></polyline></svg>
+      <span>${isPrimary && !isDisabled ? 'Primary Workspace Root' : 'Set as Primary Root'}</span>
+    </button>
+    <button type="button" class="context-menu-item act-f-toggle ${isDisabled ? 'accent' : ''}" ${canDisable ? '' : 'disabled title="At least one folder must remain active in MCP"'}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${isDisabled ? '<polygon points="5 3 19 12 5 21 5 3"></polygon>' : '<circle cx="12" cy="12" r="9"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line>'}</svg>
+      <span>${isDisabled ? 'Enable Folder in MCP' : 'Disable Folder'}</span>
+    </button>
+    <button type="button" class="context-menu-item danger act-f-remove" ${canRemove ? '' : 'disabled title="An instance must have at least one folder"'}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+      <span>Remove Folder</span>
+    </button>
+  `;
+
+  menu.onclick = (e) => e.stopPropagation();
+
+  menu.querySelector('.act-f-conv').onclick = () => {
+    closeAllDropdowns();
+    openConvModal('create', inst, null, folder);
+  };
+  menu.querySelector('.act-f-rule').onclick = async () => {
+    closeAllDropdowns();
+    let existing = (state.intelCache.rules || []).find(
+      (r) => String(r.projectFolder || '').toLowerCase() === lower
+    ) || null;
+    if (!existing && typeof window.bridgeApi.getWorkspaceIntel === 'function') {
+      try {
+        const intel = await window.bridgeApi.getWorkspaceIntel(folder);
+        if (intel && Array.isArray(intel.rules) && intel.rules.length) {
+          existing = intel.rules[0];
+        }
+      } catch (e) {}
+    }
+    openRuleEditorModal(existing ? existing.name : 'AGENTS.md', existing ? existing.content : '', folder);
+  };
+  menu.querySelector('.act-f-instr').onclick = () => {
+    closeAllDropdowns();
+    openInstInstructionModal(inst, null, folder);
+  };
+  menu.querySelector('.act-f-explorer').onclick = () => {
+    closeAllDropdowns();
+    window.bridgeApi.openFolder(folder);
+  };
+  menu.querySelector('.act-f-vscode').onclick = () => {
+    closeAllDropdowns();
+    window.bridgeApi.openVscode(folder);
+  };
+  menu.querySelector('.act-f-term').onclick = () => {
+    closeAllDropdowns();
+    window.bridgeApi.openTerminal(folder);
+  };
+  menu.querySelector('.act-f-copy').onclick = async () => {
+    closeAllDropdowns();
+    await window.bridgeApi.copyText(folder);
+    showToast(`Copied path for "${label}"`);
+  };
+  menu.querySelector('.act-f-primary').onclick = async () => {
+    closeAllDropdowns();
+    try {
+      await window.bridgeApi.setActiveFolder(inst.id, folder);
+      showToast(`Set "${label}" as primary root`);
+    } catch (err) {
+      showToast(err.message || 'Failed to set primary folder', 'error');
+    }
+  };
+  menu.querySelector('.act-f-toggle').onclick = async () => {
+    closeAllDropdowns();
+    try {
+      await window.bridgeApi.setFolderEnabled(inst.id, folder, isDisabled);
+      showToast(isDisabled ? `Enabled "${label}" in MCP` : `Disabled "${label}" (excluded from MCP)`, 'info');
+    } catch (err) {
+      showToast(err.message || 'Failed to update folder state', 'error');
+    }
+  };
+  menu.querySelector('.act-f-remove').onclick = async () => {
+    closeAllDropdowns();
+    try {
+      await window.bridgeApi.removeFolderFromInstance(inst.id, folder);
+      if (state.folderFilter.toLowerCase() === lower) state.folderFilter = 'all';
+      showToast(`Removed "${label}"`, 'info');
+    } catch (err) {
+      showToast(err.message || 'Failed to remove folder', 'error');
+    }
+  };
+
+  menu.style.visibility = 'hidden';
+  menu.classList.remove('hidden');
+  const rect = menu.getBoundingClientRect();
+  let x = 16;
+  let y = 16;
+  if (trigger && typeof trigger.getBoundingClientRect === 'function') {
+    const ar = trigger.getBoundingClientRect();
+    x = ar.left;
+    y = ar.bottom + 4;
+    if (y + rect.height > window.innerHeight - 8) {
+      y = Math.max(8, ar.top - rect.height - 4);
+    }
+  } else if (trigger && typeof trigger.x === 'number' && typeof trigger.y === 'number') {
+    x = trigger.x;
+    y = trigger.y;
+  }
+  const maxX = Math.max(8, window.innerWidth - rect.width - 8);
+  const maxY = Math.max(8, window.innerHeight - rect.height - 8);
+  menu.style.left = `${Math.max(8, Math.min(x, maxX))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, maxY))}px`;
+  menu.style.visibility = '';
 }
 
 async function copyMcpUrl(inst) {
@@ -336,8 +523,7 @@ async function selectWorkspaceFolder(inst, folder) {
 function getIntelTargetForCurrentFilter(inst) {
   if (!inst) return '';
   if (state.folderFilter === 'all') {
-    const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
-    return folders;
+    return getSortedFoldersForInstance(inst).ordered;
   }
   return state.folderFilter || inst.projectDir;
 }
@@ -388,9 +574,11 @@ function renderSidebar() {
   for (const inst of state.instances) {
     const isSelected = state.viewMode === 'instance' && inst.id === state.selectedId;
     const dotClass = getCombinedDotClass(inst);
-    const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+    const { ordered: folders, activeFolders, disabledFolders, disabledSet } = getSortedFoldersForInstance(inst);
     const totalCount = countItemsForFolder(inst, '');
     const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
+    const showDisabledDivider = activeFolders.length > 0 && disabledFolders.length > 0;
+    let renderedDisabledDivider = false;
 
     const card = document.createElement('div');
     card.className = `tree-inst-card ${isSelected ? 'active' : ''}`;
@@ -407,22 +595,33 @@ function renderSidebar() {
           </button>
         </div>
         ${folders.map((f) => {
+          const isDisabled = disabledSet.has(f.toLowerCase());
+          let dividerHtml = '';
+          if (showDisabledDivider && isDisabled && !renderedDisabledDivider) {
+            renderedDisabledDivider = true;
+            dividerHtml = `<div class="tree-folder-divider">Disabled (${disabledFolders.length})</div>`;
+          }
           const isSelectedFilter = state.folderFilter.toLowerCase() === f.toLowerCase();
           const fCount = countItemsForFolder(inst, f);
           const git = inst.folderGit && inst.folderGit[f];
           const gitTip = git && git.isRepo ? ` [${git.branch}${git.dirtyCount ? ` *${git.dirtyCount}` : ''}]` : '';
-          return `
-            <div class="tree-folder-row ${isSelectedFilter ? 'active' : ''}">
-              <button class="tree-folder-btn" data-folder="${escapeHtml(f)}" title="${escapeHtml(f + gitTip)} (active in MCP — click to filter view)">
+          const stateTip = isDisabled ? 'disabled — excluded from MCP' : 'active in MCP';
+          return `${dividerHtml}
+            <div class="tree-folder-row ${isSelectedFilter ? 'active' : ''} ${isDisabled ? 'is-disabled' : ''}" data-folder-row="${escapeHtml(f)}">
+              <button class="tree-folder-btn" data-folder="${escapeHtml(f)}" title="${escapeHtml(f + gitTip)} (${stateTip} — click to filter, right-click for actions)">
                 <span class="tree-folder-left">
-                  <span class="active-root-dot" title="Active simultaneously in MCP"></span>
+                  <span class="active-root-dot" title="${isDisabled ? 'Disabled in MCP' : 'Active simultaneously in MCP'}"></span>
                   <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                   <span>${escapeHtml(folderLabel(f))}</span>
+                  ${isDisabled ? '<span class="tree-folder-off-tag">Off</span>' : ''}
                 </span>
                 <span class="tree-folder-count">${fCount}</span>
               </button>
               <button class="tree-open-btn" data-open="${escapeHtml(f)}" title="Open ${escapeHtml(folderLabel(f))} in Explorer">
                 <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              </button>
+              <button class="tree-folder-more-btn" data-folder-menu="${escapeHtml(f)}" title="Folder Actions">
+                <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
               </button>
             </div>
           `;
@@ -504,6 +703,19 @@ function renderSidebar() {
         window.bridgeApi.openFolder(btn.dataset.open);
       };
     });
+    card.querySelectorAll('.tree-folder-more-btn').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openFolderContextMenu(inst, btn.dataset.folderMenu, btn);
+      };
+    });
+    card.querySelectorAll('.tree-folder-row[data-folder-row]').forEach((folderRow) => {
+      folderRow.oncontextmenu = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openFolderContextMenu(inst, folderRow.dataset.folderRow, { x: e.clientX, y: e.clientY });
+      };
+    });
     const addBtn = card.querySelector('.tree-folder-add');
     if (addBtn) {
       addBtn.onclick = async (e) => {
@@ -559,11 +771,11 @@ function renderConvContextChipHtml(inst, conv, includeReset = true) {
 }
 
 function renderHeaderAndConnection(inst) {
-  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+  const { ordered: folders, activeFolders, disabledFolders } = getSortedFoldersForInstance(inst);
   const viewedFolder = getViewedFolderPath(inst);
   el('viewName').textContent = inst.name;
   el('viewPath').textContent = state.folderFilter === 'all' && folders.length > 1
-    ? `${folders.length} active folders · ${folders.map((f) => folderLabel(f)).join(', ')}`
+    ? `${activeFolders.length} active folder${activeFolders.length === 1 ? '' : 's'}${disabledFolders.length ? ` (${disabledFolders.length} disabled)` : ''} · ${activeFolders.map((f) => folderLabel(f)).join(', ')}`
     : viewedFolder;
 
   const git = (inst.folderGit && inst.folderGit[viewedFolder]) || (state.intelCache.folder.toLowerCase() === viewedFolder.toLowerCase() ? state.intelCache.git : null);
@@ -635,6 +847,13 @@ function renderHeaderAndConnection(inst) {
   if (el('btnRotateTailscaleHost')) {
     el('btnRotateTailscaleHost').classList.toggle('hidden', !isTailscale);
   }
+  if (el('btnMenuRotateTailscaleHost')) {
+    el('btnMenuRotateTailscaleHost').classList.toggle('hidden', !isTailscale);
+  }
+  if (el('btnMenuNewTunnelLink')) {
+    el('btnMenuNewTunnelLink').textContent = isTailscale ? 'Re-sync Tailscale Funnel' : 'New Cloudflare Link';
+    el('btnMenuNewTunnelLink').disabled = !isRunning;
+  }
 
   renderWorkspaceChips(inst);
   renderAllowedCommands(inst);
@@ -643,17 +862,19 @@ function renderHeaderAndConnection(inst) {
 function renderWorkspaceChips(inst) {
   const wrap = el('workspaceChips');
   wrap.innerHTML = '';
-  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+  const { ordered: folders, disabledSet } = getSortedFoldersForInstance(inst);
 
   for (const folder of folders) {
+    const isDisabled = disabledSet.has(folder.toLowerCase());
     const isFiltered = state.folderFilter !== 'all' && folder.toLowerCase() === state.folderFilter.toLowerCase();
     const chip = document.createElement('div');
-    chip.className = `ws-chip${isFiltered ? ' active' : ''}`;
-    chip.title = `${folder} (active in MCP — click to filter view)`;
+    chip.className = `ws-chip${isFiltered ? ' active' : ''}${isDisabled ? ' is-disabled' : ''}`;
+    chip.title = `${folder} (${isDisabled ? 'disabled — excluded from MCP' : 'active in MCP'} · click to filter, right-click for actions)`;
     const label = folderLabel(folder);
     chip.innerHTML = `
-      <span class="ws-chip-dot" title="Active in MCP"></span>
+      <span class="ws-chip-dot" title="${isDisabled ? 'Disabled in MCP' : 'Active in MCP'}"></span>
       <span>${escapeHtml(label)}</span>
+      ${isDisabled ? '<span class="ws-chip-off-tag">Off</span>' : ''}
       <button class="ws-chip-icon btn-chip-open" title="Open ${escapeHtml(label)} in Explorer">
         <svg class="svg-ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
       </button>
@@ -662,6 +883,11 @@ function renderWorkspaceChips(inst) {
     chip.onclick = (e) => {
       if (e.target.closest('.btn-chip-open') || e.target.classList.contains('ws-chip-del')) return;
       selectWorkspaceFolder(inst, folder);
+    };
+    chip.oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFolderContextMenu(inst, folder, { x: e.clientX, y: e.clientY });
     };
     chip.querySelector('.btn-chip-open').onclick = (e) => {
       e.stopPropagation();
@@ -1531,16 +1757,16 @@ function getFilteredInstanceInstructions(inst) {
   });
 }
 
-function openInstInstructionModal(inst, item = null) {
+function openInstInstructionModal(inst, item = null, preferredFolderOverride = null) {
   state.instInstrEditId = item ? item.id : null;
   el('instInstrModalTitle').textContent = item ? 'Edit Instance Instruction' : 'Add Instance Instruction';
   el('instInstrTitle').value = item ? (item.title || '') : '';
   el('instInstrContent').value = item ? (item.content || '') : '';
   el('instInstrEnabled').checked = item ? item.enabled !== false : true;
-  const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+  const folders = getSortedFoldersForInstance(inst).ordered;
   const currentTarget = item
     ? (item.targetFolder || 'all')
-    : (state.folderFilter && state.folderFilter !== 'all' ? state.folderFilter : 'all');
+    : (preferredFolderOverride || (state.folderFilter && state.folderFilter !== 'all' ? state.folderFilter : 'all'));
   el('instInstrFolder').innerHTML =
     `<option value="all" ${currentTarget === 'all' ? 'selected' : ''}>All Folders in this Instance</option>` +
     folders.map((f) => `<option value="${escapeHtml(f)}" ${currentTarget.toLowerCase() === f.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
@@ -1781,9 +2007,7 @@ function renderIntelTab() {
 
 function openRuleEditorModal(fileName = 'AGENTS.md', content = '', targetFolder = '') {
   const inst = getSelectedInstance();
-  const folders = inst && Array.isArray(inst.folders) && inst.folders.length
-    ? inst.folders
-    : (inst && inst.projectDir ? [inst.projectDir] : []);
+  const folders = inst ? getSortedFoldersForInstance(inst).ordered : [];
   const viewedFolder = inst ? getViewedFolderPath(inst) : '';
   const preferredFolder = folders.find((f) => f.toLowerCase() === String(targetFolder || viewedFolder || '').toLowerCase())
     || targetFolder
@@ -2232,7 +2456,7 @@ function renderAll({ fromScheduled = false } = {}) {
 // ==========================================
 // MODALS & SETTINGS
 // ==========================================
-function openConvModal(mode, inst, conv = null) {
+function openConvModal(mode, inst, conv = null, preferredFolderOverride = null) {
   state.convModalMode = { mode, instId: inst.id, convId: conv ? conv.id : null };
   el('convModalTitle').textContent = mode === 'rename' ? 'Rename Conversation' : 'New Conversation';
   el('convTitleInput').value = conv ? (conv.title || '') : '';
@@ -2240,10 +2464,11 @@ function openConvModal(mode, inst, conv = null) {
   if (mode === 'rename') folderRow.classList.add('hidden');
   else {
     folderRow.classList.remove('hidden');
-    const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
-    const preferredFolder = state.folderFilter === 'all'
+    const folders = getSortedFoldersForInstance(inst).ordered;
+    const requested = preferredFolderOverride || state.folderFilter;
+    const preferredFolder = requested === 'all'
       ? 'all'
-      : (folders.find((f) => f.toLowerCase() === String(state.folderFilter || '').toLowerCase()) || inst.projectDir);
+      : (folders.find((f) => f.toLowerCase() === String(requested || '').toLowerCase()) || inst.projectDir);
     el('convFolderSelect').innerHTML =
       `<option value="all" ${preferredFolder === 'all' ? 'selected' : ''}>All Folders (Multi-Folder)</option>` +
       folders.map((f) => `<option value="${escapeHtml(f)}" ${f.toLowerCase() === preferredFolder.toLowerCase() ? 'selected' : ''}>${escapeHtml(folderLabel(f))} — ${escapeHtml(f)}</option>`).join('');
@@ -2662,23 +2887,42 @@ el('btnMenuResetContext').onclick = async () => {
   await window.bridgeApi.resetContextMeter(i.id, '');
   showToast('Reset all conversation context counters to 0', 'info');
 };
+if (el('btnMenuRegenToken')) {
+  el('btnMenuRegenToken').onclick = () => {
+    closeAllDropdowns();
+    openRegenAuthTokenConfirm();
+  };
+}
+if (el('btnMenuNewTunnelLink')) {
+  el('btnMenuNewTunnelLink').onclick = () => {
+    closeAllDropdowns();
+    triggerRestartTunnel();
+  };
+}
+if (el('btnMenuRotateTailscaleHost')) {
+  el('btnMenuRotateTailscaleHost').onclick = () => {
+    closeAllDropdowns();
+    openRotateTailscaleConfirm();
+  };
+}
 el('btnDeleteHeader').onclick = () => { closeAllDropdowns(); const i = getSelectedInstance(); if (i) openDeleteModal(i); };
 
 el('btnToggleConnConfig').onclick = () => { state.connExpanded = !state.connExpanded; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
 el('summaryApprovalBadge').onclick = () => { state.connExpanded = true; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
 el('btnToggleEndpointMask').onclick = () => { state.endpointRevealed = !state.endpointRevealed; const i = getSelectedInstance(); if (i) renderHeaderAndConnection(i); };
 el('btnCopyAuthToken').onclick = async () => { const i = getSelectedInstance(); if (i && i.authToken) { await window.bridgeApi.copyText(i.authToken); showToast('Auth token copied'); } };
+function openRegenAuthTokenConfirm() {
+  const i = getSelectedInstance();
+  if (!i) return;
+  openHistoryConfirmModal({
+    mode: 'regen-token',
+    instId: i.id,
+    title: 'Regenerate Auth Token?',
+    msg: `Generate a new auth token for "${i.name}"? The previous token will stop working immediately and any connected AI chat clients will need the updated MCP Endpoint URL.`
+  });
+}
 if (el('btnRegenAuthToken')) {
-  el('btnRegenAuthToken').onclick = () => {
-    const i = getSelectedInstance();
-    if (!i) return;
-    openHistoryConfirmModal({
-      mode: 'regen-token',
-      instId: i.id,
-      title: 'Regenerate Auth Token?',
-      msg: `Generate a new auth token for "${i.name}"? The previous token will stop working immediately and any connected AI chat clients will need the updated MCP Endpoint URL.`
-    });
-  };
+  el('btnRegenAuthToken').onclick = openRegenAuthTokenConfirm;
 }
 
 el('btnOpenFolder').onclick = () => { const i = getSelectedInstance(); if (i) window.bridgeApi.openFolder(getViewedFolderPath(i)); };
@@ -3075,14 +3319,15 @@ el('btnToggleRun').onclick = async () => {
   if (isRunning) await window.bridgeApi.stopInstance(inst.id);
   else await window.bridgeApi.startInstance(inst.id);
 };
-el('btnRestartTunnel').onclick = async () => {
+async function triggerRestartTunnel() {
   const inst = getSelectedInstance();
   if (!inst) return;
   el('resyncIcon').classList.add('spin');
   setTimeout(() => el('resyncIcon').classList.remove('spin'), 750);
   await window.bridgeApi.restartTunnel(inst.id);
   showToast(inst.tunnelProvider === 'tailscale' ? 'Re-syncing Tailscale Funnel…' : 'Refreshing Cloudflare tunnel…', 'info');
-};
+}
+el('btnRestartTunnel').onclick = triggerRestartTunnel;
 
 el('btnCopyHeader').onclick = () => copyMcpUrl(getSelectedInstance());
 el('btnCopySummaryUrl').onclick = () => copyMcpUrl(getSelectedInstance());
@@ -3808,6 +4053,14 @@ el('btnSaveExtEdit').onclick = async () => {
 
 // Keyboard shortcuts & dismiss
 document.addEventListener('click', closeAllDropdowns);
+window.addEventListener('resize', closeAllDropdowns);
+window.addEventListener('scroll', (e) => {
+  const t = e.target;
+  if (t && t.closest && t.closest('#folderContextMenu')) return;
+  if (t && t.id && (t.id === 'logsConsole' || t.id === 'cmdLogContent')) return;
+  if (t && t.classList && t.classList.contains('logs-console')) return;
+  closeAllDropdowns();
+}, true);
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
     e.preventDefault();

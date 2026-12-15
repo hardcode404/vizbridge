@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   clearHistory: (id) => ipcRenderer.invoke('bridge:clear-history', id),
   addFolderToInstance: (id, folderPath) => ipcRenderer.invoke('bridge:add-folder-to-instance', { id, folderPath }),
   removeFolderFromInstance: (id, folderPath) => ipcRenderer.invoke('bridge:remove-folder-from-instance', { id, folderPath }),
+  setFolderEnabled: (id, folderPath, enabled) => ipcRenderer.invoke('bridge:set-folder-enabled', { id, folderPath, enabled }),
   setActiveFolder: (id, folderPath) => ipcRenderer.invoke('bridge:set-active-folder', { id, folderPath }),
   rollbackConversation: (id, conversationId, toStepIndex = 0) =>
     ipcRenderer.invoke('bridge:rollback-conversation', { id, conversationId, toStepIndex }),

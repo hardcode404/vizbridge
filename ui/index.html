@@ -240,6 +240,10 @@
                   <button id="btnMenuContextSettings" class="dropdown-item">Context Settings</button>
                   <button id="btnMenuResetContext" class="dropdown-item">Reset All Context Counters</button>
                   <div class="dropdown-sep"></div>
+                  <button id="btnMenuRegenToken" class="dropdown-item">Regenerate Auth Token…</button>
+                  <button id="btnMenuNewTunnelLink" class="dropdown-item">New Tunnel Link / Re-sync</button>
+                  <button id="btnMenuRotateTailscaleHost" class="dropdown-item">Rotate Tailscale Hostname…</button>
+                  <div class="dropdown-sep"></div>
                   <button id="btnDeleteHeader" class="dropdown-item danger">Delete Instance…</button>
                 </div>
               </div>
@@ -1286,6 +1290,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Floating Folder Context Menu -->
+  <div id="folderContextMenu" class="context-menu hidden" role="menu"></div>
 
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container"></div>

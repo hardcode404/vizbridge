@@ -959,6 +959,29 @@ class InstanceManager extends EventEmitter {
       folders.unshift(primaryDir);
     }
 
+    const disabledFolders = [];
+    if (Array.isArray(cfg.disabledFolders)) {
+      for (const df of cfg.disabledFolders) {
+        if (!df) continue;
+        const resolved = path.resolve(String(df));
+        const matched = folders.find((x) => x.toLowerCase() === resolved.toLowerCase());
+        if (matched && !disabledFolders.some((x) => x.toLowerCase() === matched.toLowerCase())) {
+          disabledFolders.push(matched);
+        }
+      }
+    }
+    // Guarantee at least one active folder remains enabled
+    if (disabledFolders.length >= folders.length && folders.length > 0) {
+      const keepLower = primaryDir.toLowerCase();
+      const idx = disabledFolders.findIndex((x) => x.toLowerCase() === keepLower);
+      if (idx >= 0) disabledFolders.splice(idx, 1);
+      else disabledFolders.pop();
+    }
+    const disabledSet = new Set(disabledFolders.map((x) => x.toLowerCase()));
+    const effectivePrimaryDir = disabledSet.has(primaryDir.toLowerCase())
+      ? (folders.find((f) => !disabledSet.has(f.toLowerCase())) || primaryDir)
+      : primaryDir;
+
     const pinnedList = [];
     if (Array.isArray(cfg.pinnedConversationIds)) {
       for (const pid of cfg.pinnedConversationIds) {
@@ -974,8 +997,9 @@ class InstanceManager extends EventEmitter {
     const config = {
       id: String(cfg.id),
       name: String(cfg.name || path.basename(cfg.projectDir) || 'VizBridge'),
-      projectDir: primaryDir,
+      projectDir: effectivePrimaryDir,
       folders,
+      disabledFolders,
       port: Number(cfg.port) || this.settings.basePort,
       authToken: String(cfg.authToken || generateAuthToken()),
       tokenRotatedAt: Number(cfg.tokenRotatedAt) || Number(cfg.createdAt) || Date.now(),
@@ -1036,6 +1060,18 @@ class InstanceManager extends EventEmitter {
     };
   }
 
+  _getActiveFolders(inst) {
+    const all = Array.isArray(inst?.config?.folders) && inst.config.folders.length
+      ? inst.config.folders
+      : (inst?.config?.projectDir ? [inst.config.projectDir] : []);
+    const disabledSet = new Set(
+      (Array.isArray(inst?.config?.disabledFolders) ? inst.config.disabledFolders : [])
+        .map((f) => path.resolve(String(f)).toLowerCase())
+    );
+    const active = all.filter((f) => !disabledSet.has(path.resolve(String(f)).toLowerCase()));
+    return active.length ? active : all.slice(0, 1);
+  }
+
   _serializeInstance(inst, { includeFullCommandOutput = false } = {}) {
     const c = inst.config;
     const activeUrl = inst.publicUrl || c.lastPublicUrl || '';
@@ -1094,6 +1130,7 @@ class InstanceManager extends EventEmitter {
       name: c.name,
       projectDir: c.projectDir,
       folders: foldersList,
+      disabledFolders: Array.isArray(c.disabledFolders) ? c.disabledFolders : [],
       folderGit,
       port: c.port,
       authToken: c.authToken,
@@ -1387,7 +1424,7 @@ class InstanceManager extends EventEmitter {
           BRIDGE_BROWSER_ALLOW_EXTERNAL: this.settings.browserAllowExternalUrls ? '1' : '0',
           BRIDGE_SCREENSHOT_RESOLUTION: this.settings.screenshotResolution,
           BRIDGE_AUTO_CHECKPOINT_SEC: String(this.settings.autoCheckpointSec),
-          BRIDGE_FOLDERS: JSON.stringify(inst.config.folders || [inst.config.projectDir]),
+          BRIDGE_FOLDERS: JSON.stringify(this._getActiveFolders(inst)),
           BRIDGE_EXTERNAL_MCPS: JSON.stringify(this.settings.externalMcps || [])
         }
       }
@@ -2307,21 +2344,79 @@ class InstanceManager extends EventEmitter {
       throw new Error('Selected folder does not exist.');
     }
     const resolved = path.resolve(String(folderPath));
-    if (!inst.config.folders.some((f) => f.toLowerCase() === resolved.toLowerCase())) {
+    const lower = resolved.toLowerCase();
+    let changed = false;
+    if (!inst.config.folders.some((f) => f.toLowerCase() === lower)) {
       inst.config.folders.push(resolved);
       this._invalidateCheckpointCache(resolved);
       this._refreshFolderGitStatus(resolved, { force: true });
-      this._savePersistedInstances();
       this._pushLog(inst, 'system', 'info', `Added workspace folder: ${resolved}`);
+      changed = true;
+    }
+    if (Array.isArray(inst.config.disabledFolders) && inst.config.disabledFolders.some((f) => f.toLowerCase() === lower)) {
+      inst.config.disabledFolders = inst.config.disabledFolders.filter((f) => f.toLowerCase() !== lower);
+      this._pushLog(inst, 'system', 'info', `Enabled workspace folder: ${resolved}`);
+      changed = true;
+    }
+    if (changed) {
+      this._savePersistedInstances();
       try {
         inst.serverProcess?.send({
           type: 'update-folders',
-          folders: inst.config.folders,
+          folders: this._getActiveFolders(inst),
           activeFolder: inst.config.projectDir
         });
       } catch (e) {}
       this._emitState(id);
     }
+    return this._serializeInstance(inst);
+  }
+
+  setFolderEnabled(id, folderPath, enabled = true) {
+    const inst = this.instances.get(id);
+    if (!inst) return null;
+    const resolved = path.resolve(String(folderPath));
+    const lower = resolved.toLowerCase();
+    const matched = inst.config.folders.find((f) => f.toLowerCase() === lower);
+    if (!matched) {
+      throw new Error('Folder is not attached to this instance.');
+    }
+    if (!Array.isArray(inst.config.disabledFolders)) {
+      inst.config.disabledFolders = [];
+    }
+    const currentlyDisabled = inst.config.disabledFolders.some((f) => f.toLowerCase() === lower);
+    const wantEnabled = Boolean(enabled);
+    if (wantEnabled === !currentlyDisabled) {
+      return this._serializeInstance(inst);
+    }
+
+    let forceActive = false;
+    if (!wantEnabled) {
+      const remainingActive = this._getActiveFolders(inst).filter((f) => f.toLowerCase() !== lower);
+      if (remainingActive.length === 0) {
+        throw new Error('At least one workspace folder must remain enabled.');
+      }
+      inst.config.disabledFolders.push(matched);
+      if (inst.config.projectDir.toLowerCase() === lower) {
+        inst.config.projectDir = remainingActive[0];
+        forceActive = true;
+      }
+      this._pushLog(inst, 'system', 'info', `Disabled workspace folder (excluded from MCP): ${matched}`);
+    } else {
+      inst.config.disabledFolders = inst.config.disabledFolders.filter((f) => f.toLowerCase() !== lower);
+      this._pushLog(inst, 'system', 'info', `Enabled workspace folder (active in MCP): ${matched}`);
+    }
+
+    this._savePersistedInstances();
+    try {
+      inst.serverProcess?.send({
+        type: 'update-folders',
+        folders: this._getActiveFolders(inst),
+        activeFolder: inst.config.projectDir,
+        forceActive
+      });
+    } catch (e) {}
+    this._emitState(id);
     return this._serializeInstance(inst);
   }
 
@@ -2332,17 +2427,29 @@ class InstanceManager extends EventEmitter {
       throw new Error('An instance must have at least one folder.');
     }
     const resolved = path.resolve(String(folderPath));
-    inst.config.folders = inst.config.folders.filter((f) => f.toLowerCase() !== resolved.toLowerCase());
-    if (inst.config.projectDir.toLowerCase() === resolved.toLowerCase()) {
-      inst.config.projectDir = inst.config.folders[0];
+    const lower = resolved.toLowerCase();
+    inst.config.folders = inst.config.folders.filter((f) => f.toLowerCase() !== lower);
+    inst.config.disabledFolders = (Array.isArray(inst.config.disabledFolders) ? inst.config.disabledFolders : [])
+      .filter((f) => f.toLowerCase() !== lower);
+    // If all remaining folders were disabled, automatically re-enable the first remaining folder
+    if (inst.config.disabledFolders.length >= inst.config.folders.length && inst.config.folders.length > 0) {
+      const reEnable = inst.config.folders[0];
+      inst.config.disabledFolders = inst.config.disabledFolders.filter((f) => f.toLowerCase() !== reEnable.toLowerCase());
+    }
+    const activeFolders = this._getActiveFolders(inst);
+    let forceActive = false;
+    if (inst.config.projectDir.toLowerCase() === lower || !activeFolders.some((f) => f.toLowerCase() === inst.config.projectDir.toLowerCase())) {
+      inst.config.projectDir = activeFolders[0] || inst.config.folders[0];
+      forceActive = true;
     }
     this._savePersistedInstances();
     this._pushLog(inst, 'system', 'info', `Removed workspace folder: ${resolved}`);
     try {
       inst.serverProcess?.send({
         type: 'update-folders',
-        folders: inst.config.folders,
-        activeFolder: inst.config.projectDir
+        folders: activeFolders,
+        activeFolder: inst.config.projectDir,
+        forceActive
       });
     } catch (e) {}
     this._emitState(id);
@@ -2353,8 +2460,12 @@ class InstanceManager extends EventEmitter {
     const inst = this.instances.get(id);
     if (!inst) return null;
     const resolved = path.resolve(String(folderPath));
-    if (!inst.config.folders.some((f) => f.toLowerCase() === resolved.toLowerCase())) {
+    const lower = resolved.toLowerCase();
+    if (!inst.config.folders.some((f) => f.toLowerCase() === lower)) {
       inst.config.folders.push(resolved);
+    }
+    if (Array.isArray(inst.config.disabledFolders)) {
+      inst.config.disabledFolders = inst.config.disabledFolders.filter((f) => f.toLowerCase() !== lower);
     }
     inst.config.projectDir = resolved;
     this._savePersistedInstances();
@@ -2362,7 +2473,7 @@ class InstanceManager extends EventEmitter {
     try {
       inst.serverProcess?.send({
         type: 'update-folders',
-        folders: inst.config.folders,
+        folders: this._getActiveFolders(inst),
         activeFolder: inst.config.projectDir,
         forceActive: true
       });
@@ -2799,7 +2910,7 @@ class InstanceManager extends EventEmitter {
       this._savePersistedInstances();
       if (inst.serverStatus === 'online' || inst.tunnelStatus === 'online' || inst.tunnelStatus === 'connecting') {
         try {
-          await this.restartTunnel(inst.config.id);
+          await this.regenerateTunnel(inst.config.id);
         } catch (e) {
           this._pushLog(inst, 'tunnel', 'error', `Failed to re-sync Funnel after hostname rotation: ${e.message}`);
         }
