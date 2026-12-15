@@ -12,6 +12,13 @@ const {
   discoverProjectRules,
   saveProjectRuleFile,
   buildUnifiedDiff,
+  getTrashBypassReason,
+  shouldBypassTrash,
+  pruneTrashDir,
+  slimStepSnapshot,
+  isBloatedStepSnapshot,
+  enforceSnapshotBudget,
+  pruneOrphanSnapshots,
   saveStepSnapshot,
   loadStepSnapshot
 } = require('./workspace-intel');
@@ -669,6 +676,136 @@ test('multiple pinned conversations, simultaneous multi-folder access, HTTP PNG 
   } finally {
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('storage hygiene helpers: trash bypass/pruning, slim snapshots, snapshot disk budgets, and orphan cleanup', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-hygiene-home-'));
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-hygiene-proj-'));
+
+  try {
+    // 1. Trash bypass detection (cache/temp patterns & size cap)
+    const edgeDir = path.join(projDir, '_edge_after2_mobile_12345');
+    const qaProfileDir = path.join(projDir, '.qa-profile');
+    const normalFile = path.join(projDir, 'notes.txt');
+    const bigFile = path.join(projDir, 'big.bin');
+    fs.mkdirSync(edgeDir, { recursive: true });
+    fs.mkdirSync(qaProfileDir, { recursive: true });
+    fs.writeFileSync(normalFile, 'hello', 'utf8');
+    fs.writeFileSync(bigFile, Buffer.alloc(4096, 1));
+
+    assert.equal(getTrashBypassReason(edgeDir), 'cache-dir');
+    assert.equal(shouldBypassTrash(qaProfileDir), true);
+    assert.equal(getTrashBypassReason(normalFile, { singleEntryCap: 1024 }), '');
+    assert.equal(getTrashBypassReason(bigFile, { singleEntryCap: 1024 }), 'size-cap');
+
+    // 2. Trash pruning by age (TTL) and total size cap (oldest first)
+    const trashRoot = path.join(tmpHome, 'trash');
+    const now = Date.now();
+    const oldEntry = path.join(trashRoot, '2026-01-01T00-00-00-000Z');
+    const midEntry = path.join(trashRoot, '2026-12-14T00-00-00-000Z');
+    const newEntry = path.join(trashRoot, '2026-12-15T00-00-00-000Z');
+    fs.mkdirSync(oldEntry, { recursive: true });
+    fs.mkdirSync(midEntry, { recursive: true });
+    fs.mkdirSync(newEntry, { recursive: true });
+    fs.writeFileSync(path.join(oldEntry, 'a.bin'), Buffer.alloc(500, 1));
+    fs.writeFileSync(path.join(midEntry, 'b.bin'), Buffer.alloc(800, 2));
+    fs.writeFileSync(path.join(newEntry, 'c.bin'), Buffer.alloc(800, 3));
+
+    const tenDaysAgo = new Date(now - 10 * 24 * 60 * 60 * 1000);
+    const twoDaysAgo = new Date(now - 2 * 24 * 60 * 60 * 1000);
+    const oneHourAgo = new Date(now - 60 * 60 * 1000);
+    fs.utimesSync(oldEntry, tenDaysAgo, tenDaysAgo);
+    fs.utimesSync(midEntry, twoDaysAgo, twoDaysAgo);
+    fs.utimesSync(newEntry, oneHourAgo, oneHourAgo);
+
+    const pruneRes = pruneTrashDir(tmpHome, {
+      now,
+      maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+      maxBytes: 1000
+    });
+    assert.equal(pruneRes.removedEntries, 2, 'Should remove expired entry + oldest over-budget entry');
+    assert.equal(fs.existsSync(oldEntry), false);
+    assert.equal(fs.existsSync(midEntry), false);
+    assert.equal(fs.existsSync(newEntry), true);
+
+    // 3. Slim snapshot preserves diff when restored via saveStepSnapshot
+    const fullSnap = {
+      stepId: 's-1',
+      absPath: normalFile,
+      relPath: 'notes.txt',
+      op: 'modify',
+      existedBefore: true,
+      beforeContent: 'line1\n',
+      afterContent: 'line1\nline2\n',
+      diff: buildUnifiedDiff('line1\n', 'line1\nline2\n', 'notes.txt'),
+      ts: now
+    };
+    assert.equal(isBloatedStepSnapshot(fullSnap), true);
+    const slim = slimStepSnapshot(fullSnap);
+    assert.equal(isBloatedStepSnapshot(slim), false);
+    assert.equal('beforeContent' in slim, false);
+    assert.equal('afterContent' in slim, false);
+    assert.equal(slim.beforeBytes, Buffer.byteLength('line1\n', 'utf8'));
+    assert.equal(slim.afterBytes, Buffer.byteLength('line1\nline2\n', 'utf8'));
+    assert.match(slim.diff, /\+line2/);
+
+    saveStepSnapshot(tmpHome, 'CONV-SLIM', 's-1', slim, { skipBudget: true });
+    const restoredSnap = loadStepSnapshot(tmpHome, 'CONV-SLIM', 's-1');
+    assert.ok(restoredSnap);
+    assert.equal(restoredSnap.beforeContent, null);
+    assert.match(restoredSnap.diff, /\+line2/, 'Restoring slim snapshot must keep unified diff intact');
+
+    // 4. Per-conversation and global snapshot disk budget enforcement
+    const body = 'x'.repeat(600);
+    saveStepSnapshot(tmpHome, 'CONV-A', 'step-1', { relPath: 'a.txt', beforeContent: body, afterContent: body + '1' }, { skipBudget: true });
+    saveStepSnapshot(tmpHome, 'CONV-A', 'step-2', { relPath: 'a.txt', beforeContent: body, afterContent: body + '2' }, { skipBudget: true });
+    // Ensure deterministic mtime ordering
+    const snapRoot = path.join(tmpHome, 'gui-snapshots');
+    const a1 = path.join(snapRoot, 'CONV-A', 'step-1.json');
+    const a2 = path.join(snapRoot, 'CONV-A', 'step-2.json');
+    fs.utimesSync(a1, new Date(now - 5000), new Date(now - 5000));
+    fs.utimesSync(a2, new Date(now - 3000), new Date(now - 3000));
+
+    saveStepSnapshot(
+      tmpHome,
+      'CONV-A',
+      'step-3',
+      { relPath: 'a.txt', beforeContent: body, afterContent: body + '3' },
+      { maxConvBytes: 2200, maxTotalBytes: 100000 }
+    );
+    assert.equal(fs.existsSync(a1), false, 'Oldest snapshot in CONV-A should be evicted under per-conversation cap');
+    assert.equal(fs.existsSync(path.join(snapRoot, 'CONV-A', 'step-3.json')), true, 'Newest snapshot must be preserved');
+
+    // Global cap evicts oldest across conversations
+    saveStepSnapshot(tmpHome, 'CONV-B', 'step-b1', { relPath: 'b.txt', beforeContent: body, afterContent: body + 'b' }, { skipBudget: true });
+    const globalRes = enforceSnapshotBudget(tmpHome, '', { maxConvBytes: 100000, maxTotalBytes: 2200 });
+    assert.ok(globalRes.removedFiles >= 1, 'Global budget should evict oldest snapshots across conversations');
+    assert.ok(globalRes.totalBytes <= 2200);
+
+    // 5. Orphan snapshot cleanup respects grace window and active conversation set
+    const orphanOldDir = path.join(snapRoot, 'CONV-ORPHAN-OLD');
+    const orphanFreshDir = path.join(snapRoot, 'CONV-ORPHAN-FRESH');
+    const activeDir = path.join(snapRoot, 'CONV-ACTIVE');
+    fs.mkdirSync(orphanOldDir, { recursive: true });
+    fs.mkdirSync(orphanFreshDir, { recursive: true });
+    fs.mkdirSync(activeDir, { recursive: true });
+    const oldFile = path.join(orphanOldDir, 's1.json');
+    fs.writeFileSync(oldFile, '{"diff":"old"}', 'utf8');
+    fs.writeFileSync(path.join(orphanFreshDir, 's1.json'), '{"diff":"fresh"}', 'utf8');
+    fs.writeFileSync(path.join(activeDir, 's1.json'), '{"diff":"active"}', 'utf8');
+    const oldTime = new Date(now - 5 * 60 * 1000);
+    fs.utimesSync(oldFile, oldTime, oldTime);
+    fs.utimesSync(orphanOldDir, oldTime, oldTime);
+
+    const orphanRes = pruneOrphanSnapshots(tmpHome, new Set(['CONV-ACTIVE']), { now, graceMs: 60 * 1000 });
+    assert.equal(orphanRes.removedDirs >= 1, true);
+    assert.equal(fs.existsSync(orphanOldDir), false, 'Stale orphan snapshot dir should be removed');
+    assert.equal(fs.existsSync(orphanFreshDir), true, 'Fresh orphan snapshot dir within grace window should be kept');
+    assert.equal(fs.existsSync(activeDir), true, 'Active conversation snapshot dir must be preserved');
+  } finally {
+    fs.rmSync(projDir, { recursive: true, force: true });
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

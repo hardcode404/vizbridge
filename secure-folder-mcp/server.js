@@ -46,7 +46,9 @@ const {
   readSkillContent,
   discoverProjectRules,
   saveStepSnapshot,
-  loadStepSnapshot
+  loadStepSnapshot,
+  getTrashBypassReason,
+  pruneTrashDir
 } = require('./workspace-intel');
 const { McpHub } = require('./mcp-hub');
 const mcpHub = new McpHub((line) => console.error(line));
@@ -2110,11 +2112,18 @@ async function assertPublicHttpsUrl(urlString) {
   }
 }
 
-// Deleted items go to ~/.vizbridge/trash/<timestamp>/<project-relative path> (recoverable).
+// Deleted items go to ~/.vizbridge/trash/<timestamp>/<project-relative path> (recoverable),
+// except cache/temp dirs or items exceeding the single-entry cap which are removed directly.
 const TRASH_DIR = path.join(bridgeHomeDir, 'trash');
 function moveToTrash(resolved) {
+  const bypassReason = getTrashBypassReason(resolved);
+  if (bypassReason) {
+    fs.rmSync(resolved, { recursive: true, force: true });
+    return { trashPath: null, bypassed: true, bypassReason };
+  }
+  const owning = findOwningFolder(resolved) || rootDir;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const dest = path.join(TRASH_DIR, stamp, path.basename(rootDir), path.relative(rootDir, resolved));
+  const dest = path.join(TRASH_DIR, stamp, path.basename(owning), path.relative(owning, resolved));
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   try {
     fs.renameSync(resolved, dest);
@@ -2123,7 +2132,8 @@ function moveToTrash(resolved) {
     fs.cpSync(resolved, dest, { recursive: true, errorOnExist: false });
     fs.rmSync(resolved, { recursive: true, force: false });
   }
-  return dest;
+  try { pruneTrashDir(bridgeHomeDir); } catch (e) {}
+  return { trashPath: dest, bypassed: false, bypassReason: '' };
 }
 
 // Undo history: at most MAX_SNAPSHOTS per file and MAX_SNAPSHOT_BYTES in total.
@@ -4452,10 +4462,15 @@ async function handleToolCall(name, args) {
         throw new Error(`"${filePath}" is a directory. Pass recursive: true to delete it and everything inside.`);
       }
 
+      const owning = findOwningFolder(resolved) || rootDir;
+      const bypassPreview = getTrashBypassReason(resolved);
+      const trashNote = bypassPreview
+        ? 'bypasses Bridge trash — permanent delete'
+        : 'kept in the Bridge trash';
       await gate(ctx, 'delete-tool',
         isDir ? 'Delete folder' : 'Delete file',
-        path.relative(rootDir, resolved) + (isDir ? path.sep + ' (recursive)' : ''),
-        isDir ? 'deletes a folder and its contents (kept in the Bridge trash)' : 'deletes a file (kept in the Bridge trash)');
+        path.relative(owning, resolved) + (isDir ? path.sep + ' (recursive)' : ''),
+        isDir ? `deletes a folder and its contents (${trashNote})` : `deletes a file (${trashNote})`);
 
       assertWritable(resolved);
       // Keep a text snapshot so revert_file can bring a deleted file back.
@@ -4469,8 +4484,9 @@ async function handleToolCall(name, args) {
           oversized = true;
         }
       }
-      // Move to Bridge's trash instead of erasing, so any delete (binary, folders) can be recovered.
-      const trashPath = moveToTrash(resolved);
+      // Move to Bridge's trash instead of erasing, so any delete (binary, folders) can be recovered
+      // (cache/temp folders and oversized items >100 MB bypass trash automatically).
+      const trashResult = moveToTrash(resolved);
       recordAndEmitFileChange({
         op: 'delete',
         resolved,
@@ -4480,10 +4496,17 @@ async function handleToolCall(name, args) {
         isDir,
         skipCounts: isDir || (!oversized && deletedBefore === null)
       });
-      logInfo(`Deleted with user approval: ${resolved} -> ${trashPath}`);
+      if (trashResult.bypassed) {
+        const why = trashResult.bypassReason === 'size-cap' ? 'exceeded the 100 MB trash cap' : 'matched a cache/temp folder pattern';
+        logInfo(`Deleted with user approval (bypassed trash — ${why}): ${resolved}`);
+        return isDir
+          ? `Deleted folder "${filePath}" (approved by user; bypassed Bridge trash because it ${why}).`
+          : `Deleted file "${filePath}" (approved by user; bypassed Bridge trash because it ${why}).${deletedBefore !== null ? ' Use revert_file to restore it from memory.' : ''}`;
+      }
+      logInfo(`Deleted with user approval: ${resolved} -> ${trashResult.trashPath}`);
       return isDir
-        ? `Deleted folder "${filePath}" (approved by user). A copy is kept in the Bridge trash: ${trashPath}`
-        : `Deleted file "${filePath}" (approved by user). Use revert_file to restore it; a copy is also in the Bridge trash: ${trashPath}`;
+        ? `Deleted folder "${filePath}" (approved by user). A copy is kept in the Bridge trash: ${trashResult.trashPath}`
+        : `Deleted file "${filePath}" (approved by user). Use revert_file to restore it; a copy is also in the Bridge trash: ${trashResult.trashPath}`;
     }
 
     case 'search_files': {
@@ -5338,6 +5361,16 @@ function startStdioServer() {
 // ==========================================
 // 8. Launch
 // ==========================================
+
+// Non-blocking startup hygiene: prune expired/oversized Bridge trash entries.
+setTimeout(() => {
+  try {
+    const res = pruneTrashDir(bridgeHomeDir);
+    if (res.removedEntries > 0) {
+      logInfo(`Pruned ${res.removedEntries} expired/oversized trash entr${res.removedEntries === 1 ? 'y' : 'ies'} (${(res.freedBytes / 1048576).toFixed(1)} MB freed).`);
+    }
+  } catch (e) {}
+}, 50).unref();
 
 if (httpPort) {
   startHttpServer(httpPort);

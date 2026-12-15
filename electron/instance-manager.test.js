@@ -445,3 +445,132 @@ test('InstanceManager supports multi-folder addInstance (blank & custom name) an
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('InstanceManager storage hygiene: slimmed archives, snapshot cleanup on archive/deleteInstance, legacy compaction, and orphan pruning', async () => {
+  const { saveStepSnapshot } = require('../secure-folder-mcp/workspace-intel');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-hygiene-mgr-home-'));
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-hygiene-mgr-proj-'));
+
+  try {
+    const manager = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const inst = await manager.addInstance({ projectDir: projDir, name: 'HygieneProj', autoStart: false });
+    const convA = manager.createConversation(inst.id, { title: 'Conv Archive Test', folder: projDir });
+    const convB = manager.createConversation(inst.id, { title: 'Conv DeleteInstance Test', folder: projDir });
+
+    const bigBefore = 'const a = 1;\n' + '// pad\n'.repeat(400);
+    const bigAfter = 'const a = 2;\n' + '// pad\n'.repeat(400);
+    const demoFile = path.join(projDir, 'app.js');
+    fs.writeFileSync(demoFile, bigAfter, 'utf8');
+
+    saveStepSnapshot(tmpHome, convA.id, 'step-a1', {
+      absPath: demoFile,
+      relPath: 'app.js',
+      op: 'modify',
+      existedBefore: true,
+      beforeContent: bigBefore,
+      afterContent: bigAfter
+    });
+    saveStepSnapshot(tmpHome, convB.id, 'step-b1', {
+      absPath: demoFile,
+      relPath: 'app.js',
+      op: 'modify',
+      existedBefore: true,
+      beforeContent: bigBefore,
+      afterContent: bigAfter
+    });
+
+    const rt = manager.instances.get(inst.id);
+    rt.conversations.get(convA.id).steps.push({
+      id: 'step-a1', index: 1, ts: Date.now(), tool: 'edit_file', op: 'modify', path: 'app.js', added: 1, removed: 1, reverted: false
+    });
+    rt.conversations.get(convB.id).steps.push({
+      id: 'step-b1', index: 1, ts: Date.now(), tool: 'edit_file', op: 'modify', path: 'app.js', added: 1, removed: 1, reverted: false
+    });
+    manager._saveConversationsForInstance(rt);
+
+    const snapDirA = path.join(tmpHome, 'gui-snapshots', convA.id);
+    const snapDirB = path.join(tmpHome, 'gui-snapshots', convB.id);
+    assert.equal(fs.existsSync(snapDirA), true);
+    assert.equal(fs.existsSync(snapDirB), true);
+
+    // 1. Archiving convA deletes its gui-snapshots folder, strips full content in archive JSON, and omits stepSnapshots from listArchivedConversations()
+    const archRec = manager.archiveConversation(inst.id, convA.id);
+    assert.ok(archRec);
+    assert.equal(fs.existsSync(snapDirA), false, 'archiveConversation must delete gui-snapshots/<convId>');
+    assert.equal(archRec.stepSnapshots.length, 1);
+    assert.equal('beforeContent' in archRec.stepSnapshots[0], false);
+    assert.equal('afterContent' in archRec.stepSnapshots[0], false);
+    assert.match(archRec.stepSnapshots[0].diff, /-const a = 1;/);
+    assert.match(archRec.stepSnapshots[0].diff, /\+const a = 2;/);
+
+    const listed = manager.listArchivedConversations();
+    assert.equal(listed.length, 1);
+    assert.equal('stepSnapshots' in listed[0], false, 'listArchivedConversations should omit raw stepSnapshots from IPC payload');
+    assert.equal(listed[0].snapshotCount, 1);
+
+    // 2. Restoring archived conversation preserves unified diff in getStepDiff
+    const restoredA = manager.restoreArchivedConversation(archRec.archiveId, inst.id, { addFolder: false });
+    const restoredDiff = manager.getStepDiff(restoredA.id, 'step-a1', inst.id);
+    assert.ok(restoredDiff && restoredDiff.diff.includes('+const a = 2;'), 'Restored slim snapshot must still render unified diff');
+
+    // 3. deleteInstance cleans up gui-snapshots for its conversations
+    await manager.deleteInstance(inst.id);
+    assert.equal(fs.existsSync(snapDirB), false, 'deleteInstance must clean up gui-snapshots for archived conversations');
+
+    // 4. Legacy bloated gui-archived-conversations.json auto-compacts on startup
+    const archivePath = path.join(tmpHome, 'gui-archived-conversations.json');
+    const bloatedPayload = {
+      archived: [
+        {
+          archiveId: 'arch-legacy-1',
+          conversationId: 'CONV-LEG1',
+          title: 'Legacy Bloated Archive',
+          folder: projDir,
+          archivedAt: Date.now(),
+          steps: [{ id: 's1', path: 'app.js' }],
+          stepSnapshots: [
+            {
+              stepId: 's1',
+              relPath: 'app.js',
+              beforeContent: 'B'.repeat(20000),
+              afterContent: 'A'.repeat(20000),
+              diff: '--- a/app.js\n+++ b/app.js\n-B\n+A'
+            }
+          ],
+          checkpoints: []
+        }
+      ]
+    };
+    fs.writeFileSync(archivePath, JSON.stringify(bloatedPayload, null, 2), 'utf8');
+    const sizeBefore = fs.statSync(archivePath).size;
+
+    // Seed an orphan snapshot dir and an expired trash entry
+    const orphanDir = path.join(tmpHome, 'gui-snapshots', 'CONV-ORPHAN');
+    fs.mkdirSync(orphanDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanDir, 's1.json'), '{"diff":"x"}', 'utf8');
+    const oldTrash = path.join(tmpHome, 'trash', '2026-01-01T00-00-00-000Z');
+    fs.mkdirSync(oldTrash, { recursive: true });
+    fs.writeFileSync(path.join(oldTrash, 'old.txt'), 'expired', 'utf8');
+    const past = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(oldTrash, past, past);
+
+    const reloaded = new InstanceManager({ bridgeHomeDir: tmpHome });
+    const sizeAfter = fs.statSync(archivePath).size;
+    assert.ok(sizeAfter < sizeBefore / 4, `Legacy bloated archive should compact drastically (${sizeBefore} -> ${sizeAfter})`);
+    const parsedAfter = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
+    assert.equal('beforeContent' in parsedAfter.archived[0].stepSnapshots[0], false);
+    assert.match(parsedAfter.archived[0].stepSnapshots[0].diff, /\+A/);
+
+    const hygiene = reloaded.runStorageHygiene({ graceMs: 0 });
+    assert.equal(hygiene.orphans.removedDirs >= 1, true);
+    assert.equal(fs.existsSync(orphanDir), false, 'runStorageHygiene must remove orphan snapshot dirs');
+    assert.equal(hygiene.trash.removedEntries, 1);
+    assert.equal(fs.existsSync(oldTrash), false, 'runStorageHygiene must prune expired trash entries');
+
+    await manager.shutdown();
+    await reloaded.shutdown();
+  } finally {
+    fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

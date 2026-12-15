@@ -31,6 +31,11 @@ const {
   loadStepSnapshot,
   saveStepSnapshot,
   deleteConversationSnapshots,
+  slimStepSnapshot,
+  isBloatedStepSnapshot,
+  enforceSnapshotBudget,
+  pruneOrphanSnapshots,
+  pruneTrashDir,
   getFolderGitStatus,
   getFolderGitStatusAsync
 } = require('../secure-folder-mcp/workspace-intel');
@@ -252,6 +257,33 @@ class InstanceManager extends EventEmitter {
     this._loadSettings();
     this._loadArchivedConversations();
     this._loadPersistedInstances();
+    this.storageHygieneTimer = setTimeout(() => {
+      this.storageHygieneTimer = null;
+      if (this.isShuttingDown) return;
+      try {
+        this.runStorageHygiene();
+      } catch (e) {}
+    }, 200);
+    this.storageHygieneTimer.unref();
+  }
+
+  _collectAllActiveConversationIds(excludeInstId = '') {
+    const ids = new Set();
+    for (const [instId, inst] of this.instances.entries()) {
+      if (excludeInstId && instId === excludeInstId) continue;
+      for (const convId of inst.conversations.keys()) {
+        ids.add(convId);
+      }
+    }
+    return ids;
+  }
+
+  runStorageHygiene(opts = {}) {
+    const activeIds = this._collectAllActiveConversationIds();
+    const orphans = pruneOrphanSnapshots(this.bridgeHomeDir, activeIds, opts);
+    const snapshots = enforceSnapshotBudget(this.bridgeHomeDir, '', opts);
+    const trash = pruneTrashDir(this.bridgeHomeDir, opts);
+    return { orphans, snapshots, trash };
   }
 
   _loadSettings() {
@@ -552,6 +584,20 @@ class InstanceManager extends EventEmitter {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.archiveFilePath, 'utf8'));
       this.archivedConversations = Array.isArray(parsed.archived) ? parsed.archived : [];
+      let needsCompaction = false;
+      for (const arch of this.archivedConversations) {
+        if (Array.isArray(arch.stepSnapshots)) {
+          for (let i = 0; i < arch.stepSnapshots.length; i++) {
+            if (isBloatedStepSnapshot(arch.stepSnapshots[i])) {
+              arch.stepSnapshots[i] = slimStepSnapshot(arch.stepSnapshots[i]);
+              needsCompaction = true;
+            }
+          }
+        }
+      }
+      if (needsCompaction) {
+        this._saveArchivedConversations();
+      }
     } catch (e) {
       this.archivedConversations = [];
     }
@@ -562,7 +608,7 @@ class InstanceManager extends EventEmitter {
       this._ensureDirs();
       fs.writeFileSync(
         this.archiveFilePath,
-        JSON.stringify({ archived: this.archivedConversations.slice(0, 200) }, null, 2),
+        JSON.stringify({ archived: this.archivedConversations.slice(0, 200) }),
         'utf8'
       );
     } catch (e) {}
@@ -2008,7 +2054,7 @@ class InstanceManager extends EventEmitter {
     const stepSnapshots = [];
     for (const s of steps) {
       const snap = loadStepSnapshot(this.bridgeHomeDir, conv.id, s.id);
-      if (snap) stepSnapshots.push(snap);
+      if (snap) stepSnapshots.push(slimStepSnapshot(snap));
     }
     return {
       archiveId: `arch-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
@@ -2077,6 +2123,13 @@ class InstanceManager extends EventEmitter {
     if (archivedCount > 0) {
       this._saveArchivedConversations();
       this.emit('archive-updated', this.listArchivedConversations());
+    }
+
+    const otherActiveIds = this._collectAllActiveConversationIds(id);
+    for (const convId of archivedConvIds) {
+      if (!otherActiveIds.has(convId)) {
+        deleteConversationSnapshots(this.bridgeHomeDir, convId);
+      }
     }
 
     this.instances.delete(id);
@@ -2375,9 +2428,12 @@ class InstanceManager extends EventEmitter {
     const rec = this._buildArchiveRecord(inst, conv, allCheckpoints);
     this.archivedConversations.unshift(rec);
     this._saveArchivedConversations();
-    // Remove living context .md files from active store (content is safely preserved inside archive record)
+    // Remove living context .md files and disk snapshots from active store (diffs & checkpoints are preserved in archive)
     this._removeConversationContextFiles(inst, conv);
     inst.conversations.delete(conversationId);
+    if (!this._collectAllActiveConversationIds().has(conversationId)) {
+      deleteConversationSnapshots(this.bridgeHomeDir, conversationId);
+    }
     try {
       inst.serverProcess?.send({ type: 'delete-conversation', conversationId });
     } catch (e) {}
@@ -2397,10 +2453,14 @@ class InstanceManager extends EventEmitter {
   }
 
   listArchivedConversations() {
-    return this.archivedConversations.map((a) => ({
-      ...a,
-      checkpointCount: Array.isArray(a.checkpoints) ? a.checkpoints.length : 0
-    }));
+    return this.archivedConversations.map((a) => {
+      const { stepSnapshots, ...rest } = a;
+      return {
+        ...rest,
+        snapshotCount: Array.isArray(stepSnapshots) ? stepSnapshots.length : 0,
+        checkpointCount: Array.isArray(a.checkpoints) ? a.checkpoints.length : 0
+      };
+    });
   }
 
   restoreArchivedConversation(archiveId, targetInstanceId, { addFolder = true } = {}) {
@@ -3203,6 +3263,10 @@ class InstanceManager extends EventEmitter {
 
   async shutdown() {
     this.isShuttingDown = true;
+    if (this.storageHygieneTimer) {
+      clearTimeout(this.storageHygieneTimer);
+      this.storageHygieneTimer = null;
+    }
     this._clearCmdStopTimersForInstance(null);
     this._clearCmdOutputBatchesForInstance(null);
     this._flushAllConversationSaves();

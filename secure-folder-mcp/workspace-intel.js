@@ -35,6 +35,22 @@ const PROJECT_SKILL_DIRS = [
 const MAX_RULE_CHARS = 12000;
 const MAX_SKILL_CHARS = 24000;
 const MAX_SNAPSHOT_FILE_BYTES = 512 * 1024;
+const MAX_CONV_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const MAX_TOTAL_SNAPSHOT_BYTES = 128 * 1024 * 1024;
+const TRASH_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const TRASH_MAX_BYTES = 250 * 1024 * 1024;
+const TRASH_SINGLE_ENTRY_CAP = 100 * 1024 * 1024;
+const TRASH_SKIP_PATTERNS = [
+  /^\.qa(-profile)?$/i,
+  /^_edge(?:_|$)/i,
+  /^_chrome(?:_|$)/i,
+  /^\.chrome$/i,
+  /^DawnWebGPUCache$/i,
+  /^component_crx_cache$/i,
+  /^node_modules$/i,
+  /^\.cache$/i,
+  /^__pycache__$/i
+];
 
 function parseSkillFrontmatter(md, fallbackName) {
   const text = String(md || '');
@@ -294,15 +310,274 @@ function getSnapshotsRoot(bridgeHomeDir) {
   return path.join(bridgeHomeDir || getVizBridgeHomeDir(), 'gui-snapshots');
 }
 
-function saveStepSnapshot(bridgeHomeDir, convId, stepId, payload) {
+function getTrashRoot(bridgeHomeDir) {
+  return path.join(bridgeHomeDir || getVizBridgeHomeDir(), 'trash');
+}
+
+function getPathSizeBytes(targetPath, limit = Infinity) {
+  let stat;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (e) {
+    return 0;
+  }
+  if (!stat.isDirectory()) return stat.size || 0;
+  let total = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(targetPath, { withFileTypes: true });
+  } catch (e) {
+    return 0;
+  }
+  for (const entry of entries) {
+    const full = path.join(targetPath, entry.name);
+    if (entry.isDirectory()) {
+      total += getPathSizeBytes(full, limit - total);
+    } else {
+      try {
+        total += fs.lstatSync(full).size || 0;
+      } catch (e) {}
+    }
+    if (total >= limit) return total;
+  }
+  return total;
+}
+
+function getTrashBypassReason(targetPath, opts = {}) {
+  const base = path.basename(String(targetPath || ''));
+  const patterns = Array.isArray(opts.skipPatterns) ? opts.skipPatterns : TRASH_SKIP_PATTERNS;
+  if (patterns.some((rx) => rx.test(base))) return 'cache-dir';
+  const singleCap = Number.isFinite(opts.singleEntryCap) ? opts.singleEntryCap : TRASH_SINGLE_ENTRY_CAP;
+  try {
+    if (getPathSizeBytes(targetPath, singleCap + 1) > singleCap) return 'size-cap';
+  } catch (e) {}
+  return '';
+}
+
+function shouldBypassTrash(targetPath, opts = {}) {
+  return Boolean(getTrashBypassReason(targetPath, opts));
+}
+
+function pruneTrashDir(bridgeHomeDir, opts = {}) {
+  const trashRoot = opts.trashDir || getTrashRoot(bridgeHomeDir);
+  if (!fs.existsSync(trashRoot)) {
+    return { removedEntries: 0, freedBytes: 0, remainingBytes: 0 };
+  }
+  const maxAgeMs = Number.isFinite(opts.maxAgeMs) ? opts.maxAgeMs : TRASH_MAX_AGE_MS;
+  const maxBytes = Number.isFinite(opts.maxBytes) ? opts.maxBytes : TRASH_MAX_BYTES;
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+
+  let names;
+  try {
+    names = fs.readdirSync(trashRoot);
+  } catch (e) {
+    return { removedEntries: 0, freedBytes: 0, remainingBytes: 0 };
+  }
+
+  const entries = [];
+  for (const name of names) {
+    const fullPath = path.join(trashRoot, name);
+    try {
+      const stat = fs.lstatSync(fullPath);
+      const size = getPathSizeBytes(fullPath);
+      entries.push({ name, fullPath, mtimeMs: stat.mtimeMs || 0, size });
+    } catch (e) {}
+  }
+  entries.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.name.localeCompare(b.name));
+
+  let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
+  let removedEntries = 0;
+  let freedBytes = 0;
+
+  for (const entry of entries) {
+    const expired = (now - entry.mtimeMs) > maxAgeMs;
+    if (expired || totalBytes > maxBytes) {
+      try {
+        fs.rmSync(entry.fullPath, { recursive: true, force: true });
+        totalBytes -= entry.size;
+        freedBytes += entry.size;
+        removedEntries++;
+      } catch (e) {}
+    }
+  }
+  return { removedEntries, freedBytes, remainingBytes: Math.max(0, totalBytes) };
+}
+
+function isBloatedStepSnapshot(snap) {
+  return Boolean(
+    snap &&
+    typeof snap === 'object' &&
+    (typeof snap.beforeContent === 'string' || typeof snap.afterContent === 'string')
+  );
+}
+
+function slimStepSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return snap;
+  const { beforeContent, afterContent, ...rest } = snap;
+  const out = { ...rest };
+  if (typeof beforeContent === 'string') {
+    out.beforeBytes = Buffer.byteLength(beforeContent, 'utf8');
+  } else if (typeof out.beforeBytes !== 'number') {
+    out.beforeBytes = 0;
+  }
+  if (typeof afterContent === 'string') {
+    out.afterBytes = Buffer.byteLength(afterContent, 'utf8');
+  } else if (typeof out.afterBytes !== 'number') {
+    out.afterBytes = 0;
+  }
+  return out;
+}
+
+function listSnapshotJsonFiles(dir) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    return [];
+  }
+  const files = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (!st.isFile()) continue;
+      files.push({ dir, name, full: path.resolve(full), mtimeMs: st.mtimeMs || 0, size: st.size || 0 });
+    } catch (e) {}
+  }
+  files.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.name.localeCompare(b.name));
+  return files;
+}
+
+function enforceSnapshotBudget(bridgeHomeDir, activeConvId = '', opts = {}) {
+  const snapshotsRoot = getSnapshotsRoot(bridgeHomeDir);
+  if (!fs.existsSync(snapshotsRoot)) {
+    return { removedFiles: 0, freedBytes: 0, totalBytes: 0 };
+  }
+  const maxConvBytes = Number.isFinite(opts.maxConvBytes) ? opts.maxConvBytes : MAX_CONV_SNAPSHOT_BYTES;
+  const maxTotalBytes = Number.isFinite(opts.maxTotalBytes) ? opts.maxTotalBytes : MAX_TOTAL_SNAPSHOT_BYTES;
+  const keepFile = opts.keepFile ? path.resolve(opts.keepFile) : '';
+
+  let removedFiles = 0;
+  let freedBytes = 0;
+
+  // 1. Per-conversation cap
+  if (activeConvId) {
+    const convDir = path.join(snapshotsRoot, String(activeConvId).replace(/[^0-9A-Za-z_-]/g, '_'));
+    if (fs.existsSync(convDir)) {
+      const files = listSnapshotJsonFiles(convDir);
+      let convBytes = files.reduce((s, f) => s + f.size, 0);
+      for (const f of files) {
+        if (convBytes <= maxConvBytes) break;
+        if (keepFile && f.full === keepFile) continue;
+        try {
+          fs.rmSync(f.full, { force: true });
+          convBytes -= f.size;
+          freedBytes += f.size;
+          removedFiles++;
+        } catch (e) {}
+      }
+    }
+  }
+
+  // 2. Global cap across all conversations
+  const allFiles = [];
+  const touchedDirs = new Set();
+  let dirEntries;
+  try {
+    dirEntries = fs.readdirSync(snapshotsRoot, { withFileTypes: true });
+  } catch (e) {
+    return { removedFiles, freedBytes, totalBytes: 0 };
+  }
+  for (const entry of dirEntries) {
+    if (!entry.isDirectory()) continue;
+    const subDir = path.join(snapshotsRoot, entry.name);
+    allFiles.push(...listSnapshotJsonFiles(subDir));
+  }
+  allFiles.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.full.localeCompare(b.full));
+
+  let totalBytes = allFiles.reduce((s, f) => s + f.size, 0);
+  for (const f of allFiles) {
+    if (totalBytes <= maxTotalBytes) break;
+    if (keepFile && f.full === keepFile) continue;
+    try {
+      fs.rmSync(f.full, { force: true });
+      totalBytes -= f.size;
+      freedBytes += f.size;
+      removedFiles++;
+      touchedDirs.add(f.dir);
+    } catch (e) {}
+  }
+
+  for (const d of touchedDirs) {
+    try {
+      if (fs.existsSync(d) && fs.readdirSync(d).length === 0) {
+        fs.rmdirSync(d);
+      }
+    } catch (e) {}
+  }
+
+  return { removedFiles, freedBytes, totalBytes: Math.max(0, totalBytes) };
+}
+
+function pruneOrphanSnapshots(bridgeHomeDir, activeConvIds, opts = {}) {
+  const snapshotsRoot = getSnapshotsRoot(bridgeHomeDir);
+  if (!fs.existsSync(snapshotsRoot)) {
+    return { removedDirs: 0, freedBytes: 0 };
+  }
+  const activeSet = new Set(
+    Array.from(activeConvIds || []).map((id) => String(id).replace(/[^0-9A-Za-z_-]/g, '_'))
+  );
+  const graceMs = Number.isFinite(opts.graceMs) ? opts.graceMs : 60 * 1000;
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+
+  let entries;
+  try {
+    entries = fs.readdirSync(snapshotsRoot, { withFileTypes: true });
+  } catch (e) {
+    return { removedDirs: 0, freedBytes: 0 };
+  }
+
+  let removedDirs = 0;
+  let freedBytes = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (activeSet.has(entry.name)) continue;
+    const fullDir = path.join(snapshotsRoot, entry.name);
+    let newestMtime = 0;
+    try {
+      newestMtime = fs.statSync(fullDir).mtimeMs || 0;
+      for (const f of fs.readdirSync(fullDir)) {
+        try {
+          const mt = fs.statSync(path.join(fullDir, f)).mtimeMs || 0;
+          if (mt > newestMtime) newestMtime = mt;
+        } catch (e) {}
+      }
+    } catch (e) {}
+    if (graceMs > 0 && (now - newestMtime) < graceMs) continue;
+    const size = getPathSizeBytes(fullDir);
+    try {
+      fs.rmSync(fullDir, { recursive: true, force: true });
+      removedDirs++;
+      freedBytes += size;
+    } catch (e) {}
+  }
+  return { removedDirs, freedBytes };
+}
+
+function saveStepSnapshot(bridgeHomeDir, convId, stepId, payload, opts = {}) {
   try {
     const beforeStr = payload.beforeContent != null ? String(payload.beforeContent) : null;
     const afterStr = payload.afterContent != null ? String(payload.afterContent) : null;
+    const hasContent = beforeStr !== null || afterStr !== null;
     const tooBig = (beforeStr && Buffer.byteLength(beforeStr, 'utf8') > MAX_SNAPSHOT_FILE_BYTES) ||
       (afterStr && Buffer.byteLength(afterStr, 'utf8') > MAX_SNAPSHOT_FILE_BYTES);
     const dir = path.join(getSnapshotsRoot(bridgeHomeDir), String(convId).replace(/[^0-9A-Za-z_-]/g, '_'));
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${String(stepId).replace(/[^0-9A-Za-z_-]/g, '_')}.json`);
+    const diffText = hasContent
+      ? buildUnifiedDiff(beforeStr, afterStr, payload.relPath || 'file')
+      : (typeof payload.diff === 'string' ? payload.diff : '');
     const record = {
       stepId,
       absPath: payload.absPath || '',
@@ -311,10 +586,13 @@ function saveStepSnapshot(bridgeHomeDir, convId, stepId, payload) {
       existedBefore: Boolean(payload.existedBefore),
       beforeContent: tooBig ? null : beforeStr,
       afterContent: tooBig ? null : afterStr,
-      diff: buildUnifiedDiff(beforeStr, afterStr, payload.relPath || 'file'),
+      diff: diffText,
       ts: payload.ts || Date.now()
     };
     fs.writeFileSync(file, JSON.stringify(record), 'utf8');
+    if (opts.skipBudget !== true) {
+      enforceSnapshotBudget(bridgeHomeDir, convId, { ...opts, keepFile: file });
+    }
     return { saved: !tooBig, diff: record.diff };
   } catch (e) {
     return { saved: false, diff: '' };
@@ -424,11 +702,25 @@ module.exports = {
   RULE_CANDIDATES,
   USER_SKILL_DIRS,
   PROJECT_SKILL_DIRS,
+  MAX_CONV_SNAPSHOT_BYTES,
+  MAX_TOTAL_SNAPSHOT_BYTES,
+  TRASH_MAX_AGE_MS,
+  TRASH_MAX_BYTES,
+  TRASH_SINGLE_ENTRY_CAP,
+  TRASH_SKIP_PATTERNS,
   discoverSkills,
   readSkillContent,
   discoverProjectRules,
   saveProjectRuleFile,
   buildUnifiedDiff,
+  getPathSizeBytes,
+  getTrashBypassReason,
+  shouldBypassTrash,
+  pruneTrashDir,
+  isBloatedStepSnapshot,
+  slimStepSnapshot,
+  enforceSnapshotBudget,
+  pruneOrphanSnapshots,
   saveStepSnapshot,
   loadStepSnapshot,
   deleteConversationSnapshots,
