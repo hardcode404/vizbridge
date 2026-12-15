@@ -51,7 +51,9 @@ const {
   pruneTrashDir
 } = require('./workspace-intel');
 const { McpHub } = require('./mcp-hub');
-const mcpHub = new McpHub((line) => console.error(line));
+const mcpHub = new McpHub((line) => console.error(line), {
+  bridgeHomeDir: process.env.BRIDGE_HOME_DIR || getVizBridgeHomeDir()
+});
 try {
   if (process.env.BRIDGE_EXTERNAL_MCPS) {
     mcpHub.configure(JSON.parse(process.env.BRIDGE_EXTERNAL_MCPS));
@@ -1155,6 +1157,10 @@ if (typeof process.on === 'function') {
     if (msg.type === 'update-external-mcps') {
       mcpHub.configure(Array.isArray(msg.externalMcps) ? msg.externalMcps : []);
       mcpHub.warmup().catch(() => {});
+      return;
+    }
+    if (msg.type === 'reset-external-mcp-auth') {
+      mcpHub.resetAuthForUrl(msg.url || '');
       return;
     }
     if (msg.type === 'set-approval-mode') {

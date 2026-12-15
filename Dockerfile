@@ -12,7 +12,7 @@ RUN apk upgrade --no-cache \
 
 WORKDIR /app
 COPY package.json ./
-COPY secure-folder-mcp/server.js secure-folder-mcp/context-compactor.js secure-folder-mcp/home-dir.js secure-folder-mcp/workspace-intel.js secure-folder-mcp/mcp-hub.js secure-folder-mcp/browser-tools.js ./secure-folder-mcp/
+COPY secure-folder-mcp/server.js secure-folder-mcp/context-compactor.js secure-folder-mcp/home-dir.js secure-folder-mcp/workspace-intel.js secure-folder-mcp/mcp-hub.js secure-folder-mcp/mcp-oauth.js secure-folder-mcp/browser-tools.js ./secure-folder-mcp/
 
 ENV NODE_ENV=production \
     BRIDGE_HOST=0.0.0.0

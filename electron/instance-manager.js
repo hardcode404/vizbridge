@@ -20,6 +20,11 @@ const {
 } = require('../tailscale-tunnel');
 const { hashPassword } = require('./lan-server');
 const { sanitizeExternalMcps, testExternalMcpConfig } = require('../secure-folder-mcp/mcp-hub');
+const {
+  authorizeOAuthMcp,
+  deleteOAuthRecord,
+  getOAuthStatus
+} = require('../secure-folder-mcp/mcp-oauth');
 const { createContextCompactor, generateConversationId } = require('../secure-folder-mcp/context-compactor');
 const { getVizBridgeHomeDir } = require('../secure-folder-mcp/home-dir');
 const {
@@ -379,7 +384,60 @@ class InstanceManager extends EventEmitter {
   }
 
   async testExternalMcp(config) {
-    return await testExternalMcpConfig(config);
+    return await testExternalMcpConfig(config, { bridgeHomeDir: this.bridgeHomeDir });
+  }
+
+  getExternalMcpOAuthStatus(url) {
+    return getOAuthStatus(url, { bridgeHomeDir: this.bridgeHomeDir });
+  }
+
+  getExternalMcpOAuthStatuses(urls = []) {
+    const out = {};
+    for (const raw of Array.isArray(urls) ? urls : []) {
+      const u = String(raw || '').trim();
+      if (!u) continue;
+      out[u] = getOAuthStatus(u, { bridgeHomeDir: this.bridgeHomeDir });
+    }
+    return out;
+  }
+
+  async authorizeExternalMcp(config, { openExternal } = {}) {
+    const [cfg] = sanitizeExternalMcps([{ ...(config || {}), transport: 'http', authType: 'oauth', enabled: true }]);
+    if (!cfg || !cfg.url) {
+      throw new Error('A valid HTTP/HTTPS MCP Server URL is required for OAuth sign-in.');
+    }
+    const res = await authorizeOAuthMcp({
+      url: cfg.url,
+      clientId: cfg.oauthClientId,
+      clientSecret: cfg.oauthClientSecret,
+      scope: cfg.oauthScope,
+      bridgeHomeDir: this.bridgeHomeDir,
+      openExternal
+    });
+    for (const inst of this.instances.values()) {
+      try {
+        inst.serverProcess?.send({ type: 'reset-external-mcp-auth', url: cfg.url });
+      } catch (e) {}
+    }
+    return {
+      ...res,
+      oauthStatus: getOAuthStatus(cfg.url, { bridgeHomeDir: this.bridgeHomeDir })
+    };
+  }
+
+  disconnectExternalMcpOAuth(url) {
+    const cleanUrl = String(url || '').trim();
+    const removed = deleteOAuthRecord(cleanUrl, { bridgeHomeDir: this.bridgeHomeDir });
+    for (const inst of this.instances.values()) {
+      try {
+        inst.serverProcess?.send({ type: 'reset-external-mcp-auth', url: cleanUrl });
+      } catch (e) {}
+    }
+    return {
+      ok: true,
+      removed,
+      oauthStatus: getOAuthStatus(cleanUrl, { bridgeHomeDir: this.bridgeHomeDir })
+    };
   }
 
   updateSettings(patch = {}, { applyModeToExisting = false } = {}) {

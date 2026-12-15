@@ -472,6 +472,24 @@ function registerIpcHandlers() {
   ipcMain.handle('bridge:test-external-mcp', async (_event, config) => {
     return await instanceManager.testExternalMcp(config);
   });
+
+  ipcMain.handle('bridge:authorize-external-mcp', async (_event, config) => {
+    return await instanceManager.authorizeExternalMcp(config, {
+      openExternal: (authUrl) => shell.openExternal(authUrl)
+    });
+  });
+
+  ipcMain.handle('bridge:disconnect-external-mcp-oauth', (_event, url) => {
+    return instanceManager.disconnectExternalMcpOAuth(url);
+  });
+
+  ipcMain.handle('bridge:get-external-mcp-oauth-status', (_event, url) => {
+    return instanceManager.getExternalMcpOAuthStatus(url);
+  });
+
+  ipcMain.handle('bridge:get-external-mcp-oauth-statuses', (_event, urls) => {
+    return instanceManager.getExternalMcpOAuthStatuses(urls);
+  });
 }
 
 app.whenReady().then(async () => {

@@ -1106,44 +1106,75 @@
     <div class="modal-card modal-wide">
       <div class="modal-header"><h3>External MCPs &amp; Local LLM Endpoints</h3></div>
       <div class="modal-body">
-        <p class="muted" style="margin-bottom: 10px;">Connect local MCP servers (e.g. Blender MCP) or local OpenAI-compatible LLM servers (llama.cpp, Unsloth, Ollama, LM Studio) so your web AI client can use them through VizBridge.</p>
+        <p class="muted" style="margin-bottom: 10px;">Connect local or remote MCP servers (e.g. Tripo Studio, Blender MCP) or OpenAI-compatible LLM servers (llama.cpp, Unsloth, Ollama, LM Studio) so your web AI client can use them through your single VizBridge URL.</p>
         <div class="ext-presets-row">
           <span class="muted" style="font-size: 11.5px; font-weight: 600;">Quick Add:</span>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="tripo">+ Tripo Studio</button>
+          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="remote-http">+ Remote HTTP MCP</button>
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="llamacpp">+ llama.cpp</button>
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="unsloth">+ Unsloth / Strata</button>
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="ollama">+ Ollama</button>
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="blender">+ Blender MCP</button>
-          <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="custom-http">+ Custom HTTP MCP</button>
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="custom-stdio">+ Custom Stdio MCP</button>
         </div>
         <div id="extMcpList" class="list-stack" style="margin-top: 10px; max-height: 220px; overflow-y: auto;"></div>
         <div id="extMcpEditor" class="ext-editor-box hidden">
           <div class="ext-editor-title" id="extMcpEditorTitle">Add Connector</div>
           <div class="form-grid">
-            <div class="form-row"><label for="extName">Display Name</label><input id="extName" type="text" class="text-input" placeholder="e.g. llama.cpp Local" /></div>
-            <div class="form-row"><label for="extId">Tool Prefix ID</label><input id="extId" type="text" class="text-input" placeholder="e.g. llamacpp" /></div>
+            <div class="form-row"><label for="extName">Display Name</label><input id="extName" type="text" class="text-input" placeholder="e.g. Tripo Studio" /></div>
+            <div class="form-row"><label for="extId">Tool Prefix ID</label><input id="extId" type="text" class="text-input" placeholder="e.g. tripo" /></div>
             <div class="form-row">
               <label for="extTransport">Connector Type</label>
               <select id="extTransport" class="select-input">
+                <option value="http">MCP Server (HTTP / Remote / OAuth)</option>
                 <option value="openai-http">Local LLM (OpenAI HTTP)</option>
                 <option value="stdio">Local MCP Process (stdio)</option>
-                <option value="http">Local MCP Server (HTTP / SSE)</option>
               </select>
             </div>
             <div class="form-row">
               <label for="extMode">Tool Exposure Mode</label>
               <select id="extMode" class="select-input">
-                <option value="direct">Direct Tools (prefix_toolname)</option>
-                <option value="proxy">On-Demand Proxy (saves context)</option>
+                <option value="proxy">On-Demand Proxy (recommended for remote MCPs)</option>
+                <option value="direct">Direct Tools (prefix__toolname)</option>
               </select>
             </div>
           </div>
           <div id="extHttpFields" style="margin-top: 8px;">
-            <div class="form-row"><label for="extUrl">Local Server URL</label><input id="extUrl" type="text" class="text-input" placeholder="http://127.0.0.1:8080/v1" /></div>
-            <div class="form-grid" style="grid-template-columns: 1fr 1fr 100px; margin-top: 8px;">
-              <div class="form-row" id="extModelRow"><label for="extModel">Model Name (optional)</label><input id="extModel" type="text" class="text-input" placeholder="Auto-detect" /></div>
-              <div class="form-row"><label for="extApiKey">API Key (optional)</label><input id="extApiKey" type="password" class="text-input" /></div>
+            <div class="form-grid" style="grid-template-columns: 1fr 110px;">
+              <div class="form-row"><label for="extUrl">Server URL</label><input id="extUrl" type="text" class="text-input" placeholder="https://msapi.tripo3d.ai/mcp or http://127.0.0.1:8080/v1" /></div>
               <div class="form-row"><label for="extTimeout">Timeout (s)</label><input id="extTimeout" type="number" min="5" max="600" value="120" class="text-input" /></div>
+            </div>
+            <div class="form-grid" style="margin-top: 8px;">
+              <div class="form-row" id="extAuthTypeRow">
+                <label for="extAuthType">Authentication</label>
+                <select id="extAuthType" class="select-input">
+                  <option value="none">No Auth</option>
+                  <option value="bearer">API Key (Bearer)</option>
+                  <option value="oauth">OAuth 2.0 (Browser Sign-In)</option>
+                </select>
+              </div>
+              <div class="form-row" id="extModelRow"><label for="extModel">Model Name (optional)</label><input id="extModel" type="text" class="text-input" placeholder="Auto-detect" /></div>
+              <div class="form-row" id="extApiKeyRow"><label for="extApiKey">API Key / Bearer Token</label><input id="extApiKey" type="password" class="text-input" placeholder="Paste API key or token" /></div>
+            </div>
+            <div id="extOAuthBox" class="ext-oauth-box hidden">
+              <div class="inline-between" style="gap: 10px; flex-wrap: wrap;">
+                <div>
+                  <div style="font-size: 12px; font-weight: 600;">OAuth 2.0 Sign-In</div>
+                  <div id="extOAuthStatusText" class="muted" style="font-size: 11.5px; margin-top: 2px;">Not signed in yet. Click Authorize to sign in via your browser.</div>
+                </div>
+                <div class="inline-row">
+                  <button id="btnDisconnectExtOAuth" type="button" class="btn btn-ghost btn-xs hidden">Disconnect</button>
+                  <button id="btnAuthExtOAuth" type="button" class="btn btn-primary btn-xs">Authorize (Browser Sign-In)</button>
+                </div>
+              </div>
+              <details style="margin-top: 8px;">
+                <summary class="muted" style="font-size: 11.5px; cursor: pointer;">Advanced OAuth (optional — leave blank for Dynamic Client Registration)</summary>
+                <div class="form-grid" style="margin-top: 8px;">
+                  <div class="form-row"><label for="extOAuthClientId">Client ID (optional)</label><input id="extOAuthClientId" type="text" class="text-input" placeholder="Auto-registered if blank" /></div>
+                  <div class="form-row"><label for="extOAuthClientSecret">Client Secret (optional)</label><input id="extOAuthClientSecret" type="password" class="text-input" placeholder="Optional" /></div>
+                </div>
+                <div class="form-row" style="margin-top: 6px;"><label for="extOAuthScope">Scopes (optional)</label><input id="extOAuthScope" type="text" class="text-input" placeholder="Auto-discovered from server metadata" /></div>
+              </details>
             </div>
           </div>
           <div id="extStdioFields" class="hidden" style="margin-top: 8px;">

@@ -88,6 +88,10 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   revokeLanSessions: () => ipcRenderer.invoke('bridge:revoke-lan-sessions'),
   systemPower: (action) => ipcRenderer.invoke('bridge:system-power', action),
   testExternalMcp: (config) => ipcRenderer.invoke('bridge:test-external-mcp', config),
+  authorizeExternalMcp: (config) => ipcRenderer.invoke('bridge:authorize-external-mcp', config),
+  disconnectExternalMcpOAuth: (url) => ipcRenderer.invoke('bridge:disconnect-external-mcp-oauth', url),
+  getExternalMcpOAuthStatus: (url) => ipcRenderer.invoke('bridge:get-external-mcp-oauth-status', url),
+  getExternalMcpOAuthStatuses: (urls) => ipcRenderer.invoke('bridge:get-external-mcp-oauth-statuses', urls),
 
   onInstanceUpdated: (cb) => {
     const handler = (_e, data) => cb(data);

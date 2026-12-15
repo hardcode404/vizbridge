@@ -2,6 +2,11 @@ const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
 const readline = require('readline');
+const {
+  normalizeResourceUrl,
+  getValidOAuthAccessToken,
+  getOAuthStatus
+} = require('./mcp-oauth');
 
 function slugifyId(raw, fallback = 'mcp') {
   const cleaned = String(raw || '')
@@ -56,6 +61,16 @@ function sanitizeExternalMcps(list) {
       }
     }
 
+    const rawAuthType = typeof item.authType === 'string' ? item.authType.trim().toLowerCase() : '';
+    const apiKey = typeof item.apiKey === 'string' ? item.apiKey.trim() : '';
+    const authType = rawAuthType === 'oauth'
+      ? 'oauth'
+      : rawAuthType === 'bearer'
+        ? 'bearer'
+        : rawAuthType === 'none'
+          ? 'none'
+          : (apiKey ? 'bearer' : 'none');
+
     out.push({
       id,
       name: String(item.name || id).trim().slice(0, 64),
@@ -66,7 +81,11 @@ function sanitizeExternalMcps(list) {
       args,
       env,
       url: typeof item.url === 'string' ? item.url.trim() : '',
-      apiKey: typeof item.apiKey === 'string' ? item.apiKey.trim() : '',
+      authType,
+      apiKey,
+      oauthClientId: typeof item.oauthClientId === 'string' ? item.oauthClientId.trim() : '',
+      oauthClientSecret: typeof item.oauthClientSecret === 'string' ? item.oauthClientSecret.trim() : '',
+      oauthScope: typeof item.oauthScope === 'string' ? item.oauthScope.trim() : '',
       model: typeof item.model === 'string' ? item.model.trim() : '',
       systemPrompt: typeof item.systemPrompt === 'string' ? item.systemPrompt.trim() : '',
       timeoutSec: Math.min(600, Math.max(5, Number(item.timeoutSec) || 120))
@@ -312,8 +331,9 @@ class StdioMcpClient {
 }
 
 class HttpMcpClient {
-  constructor(config) {
+  constructor(config, { bridgeHomeDir } = {}) {
     this.config = config;
+    this.bridgeHomeDir = bridgeHomeDir;
     this.sessionId = null;
     this.nextId = 1;
     this.tools = [];
@@ -340,7 +360,7 @@ class HttpMcpClient {
       await this._rpc('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'VizBridge-MCP-Hub', version: '0.1.0' }
+        clientInfo: { name: 'VizBridge-MCP-Hub', version: '0.1.4' }
       });
       await this._notify('notifications/initialized', {});
       const listed = await this._rpc('tools/list', {});
@@ -354,34 +374,59 @@ class HttpMcpClient {
     }
   }
 
-  _headers() {
+  async _headers({ forceRefresh = false } = {}) {
     const h = { Accept: 'application/json, text/event-stream' };
-    if (this.config.apiKey) h.Authorization = `Bearer ${this.config.apiKey}`;
+    if (this.config.authType === 'oauth') {
+      const token = await getValidOAuthAccessToken(this.config.url, {
+        bridgeHomeDir: this.bridgeHomeDir,
+        forceRefresh
+      });
+      h.Authorization = `Bearer ${token}`;
+    } else if (this.config.apiKey) {
+      h.Authorization = `Bearer ${this.config.apiKey}`;
+    }
     if (this.sessionId) h['Mcp-Session-Id'] = this.sessionId;
     return h;
   }
 
   async _notify(method, params) {
     try {
+      const headers = await this._headers();
       await httpJsonRequest(this.config.url, {
         method: 'POST',
-        headers: this._headers(),
+        headers,
         body: { jsonrpc: '2.0', method, params },
         timeoutMs: 10000
       });
     } catch (e) {}
   }
 
-  async _rpc(method, params) {
+  async _rpc(method, params, { allowAuthRetry = true } = {}) {
     const id = this.nextId++;
-    const res = await httpJsonRequest(this.config.url, {
+    const headers = await this._headers();
+    let res = await httpJsonRequest(this.config.url, {
       method: 'POST',
-      headers: this._headers(),
+      headers,
       body: { jsonrpc: '2.0', id, method, params },
       timeoutMs: (this.config.timeoutSec || 120) * 1000
     });
+    if (res.status === 401 && this.config.authType === 'oauth' && allowAuthRetry) {
+      const refreshedHeaders = await this._headers({ forceRefresh: true });
+      res = await httpJsonRequest(this.config.url, {
+        method: 'POST',
+        headers: refreshedHeaders,
+        body: { jsonrpc: '2.0', id, method, params },
+        timeoutMs: (this.config.timeoutSec || 120) * 1000
+      });
+    }
     const sid = res.headers['mcp-session-id'];
     if (sid) this.sessionId = Array.isArray(sid) ? sid[0] : sid;
+    if (res.status === 401) {
+      const hint = this.config.authType === 'oauth'
+        ? 'OAuth authorization required or expired. Open External MCPs in VizBridge and click "Authorize (OAuth)".'
+        : 'Unauthorized (HTTP 401). Check the API key or switch Auth Mode to OAuth 2.0 (Browser Sign-In).';
+      throw new Error(`${hint} (${this.config.url})`);
+    }
     if (res.status >= 400) {
       throw new Error(`HTTP ${res.status} from ${this.config.url}: ${res.raw.slice(0, 300)}`);
     }
@@ -555,8 +600,9 @@ class OpenAiHttpClient {
 }
 
 class McpHub {
-  constructor(logFn = () => {}) {
+  constructor(logFn = () => {}, { bridgeHomeDir } = {}) {
     this.log = logFn;
+    this.bridgeHomeDir = bridgeHomeDir;
     this.entries = new Map(); // id -> { config, client }
     this.directMap = new Map(); // exposedName -> { serverId, toolName }
   }
@@ -581,7 +627,7 @@ class McpHub {
       if (prev) prev.client.close();
       let client;
       if (cfg.transport === 'openai-http') client = new OpenAiHttpClient(cfg);
-      else if (cfg.transport === 'http') client = new HttpMcpClient(cfg);
+      else if (cfg.transport === 'http') client = new HttpMcpClient(cfg, { bridgeHomeDir: this.bridgeHomeDir });
       else client = new StdioMcpClient(cfg, this.log);
       this.entries.set(cfg.id, { config: cfg, client });
     }
@@ -634,7 +680,7 @@ class McpHub {
     if (hasProxy || hasAny) {
       metaTools.push({
         name: 'mcp_list_external_tools',
-        description: 'List all external local MCP servers and local LLM endpoints connected to VizBridge (e.g. Blender MCP, llama.cpp, Unsloth, Strata Engine) along with their tools.',
+        description: 'List all external MCP servers (local or remote HTTP/OAuth, e.g. Tripo Studio, Blender MCP) and LLM endpoints connected to VizBridge along with their tools.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -646,7 +692,7 @@ class McpHub {
     if (hasProxy) {
       metaTools.push({
         name: 'mcp_call_external_tool',
-        description: 'Invoke a tool on an external local MCP server configured in proxy mode.',
+        description: 'Invoke a tool on an external MCP server (local or remote HTTP/OAuth) configured in proxy mode.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -738,6 +784,16 @@ class McpHub {
     return `Connected external MCPs / local LLMs: ${items.join('; ')}.`;
   }
 
+  resetAuthForUrl(url = '') {
+    const target = url ? normalizeResourceUrl(url) : '';
+    for (const entry of this.entries.values()) {
+      if (entry.config.transport !== 'http') continue;
+      if (!target || normalizeResourceUrl(entry.config.url) === target) {
+        entry.client.close();
+      }
+    }
+  }
+
   closeAll() {
     for (const entry of this.entries.values()) {
       entry.client.close();
@@ -747,14 +803,14 @@ class McpHub {
   }
 }
 
-async function testExternalMcpConfig(rawConfig) {
+async function testExternalMcpConfig(rawConfig, { bridgeHomeDir } = {}) {
   const [cfg] = sanitizeExternalMcps([{ ...rawConfig, enabled: true }]);
   if (!cfg) return { ok: false, error: 'Invalid configuration' };
-  cfg.timeoutSec = Math.min(15, cfg.timeoutSec || 15);
+  cfg.timeoutSec = Math.min(20, cfg.timeoutSec || 20);
 
   let client;
   if (cfg.transport === 'openai-http') client = new OpenAiHttpClient(cfg);
-  else if (cfg.transport === 'http') client = new HttpMcpClient(cfg);
+  else if (cfg.transport === 'http') client = new HttpMcpClient(cfg, { bridgeHomeDir });
   else client = new StdioMcpClient(cfg);
 
   try {
@@ -764,13 +820,16 @@ async function testExternalMcpConfig(rawConfig) {
       id: cfg.id,
       name: cfg.name,
       transport: cfg.transport,
+      authType: cfg.authType,
+      oauthStatus: cfg.authType === 'oauth' ? getOAuthStatus(cfg.url, { bridgeHomeDir }) : null,
       tools: (client.tools || []).map((t) => ({ name: t.name, description: t.description || '' })),
       models: client.models || []
     };
   } catch (err) {
     return {
       ok: false,
-      error: err.message || String(err)
+      error: err.message || String(err),
+      oauthStatus: cfg.authType === 'oauth' ? getOAuthStatus(cfg.url, { bridgeHomeDir }) : null
     };
   } finally {
     client.close();

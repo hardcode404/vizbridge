@@ -3450,31 +3450,106 @@ document.querySelectorAll('.filter-btn').forEach((btn) => {
 
 // External MCPs Hub
 let extMcpsCache = [];
+let extOAuthStatuses = {};
 let editingExtIndex = -1;
 const EXT_PRESETS = {
-  llamacpp: { name: 'llama.cpp Server', id: 'llamacpp', transport: 'openai-http', mode: 'direct', url: 'http://127.0.0.1:8080/v1', model: '', apiKey: '', timeoutSec: 120 },
-  unsloth: { name: 'Unsloth / Strata Engine', id: 'local_llm', transport: 'openai-http', mode: 'direct', url: 'http://127.0.0.1:8000/v1', model: '', apiKey: '', timeoutSec: 120 },
-  ollama: { name: 'Ollama Local', id: 'ollama', transport: 'openai-http', mode: 'direct', url: 'http://127.0.0.1:11434/v1', model: '', apiKey: '', timeoutSec: 120 },
-  blender: { name: 'Blender MCP', id: 'blender', transport: 'stdio', mode: 'direct', command: 'uvx', args: ['blender-mcp'], timeoutSec: 120 },
-  'custom-http': { name: 'Local HTTP MCP', id: 'local_mcp', transport: 'http', mode: 'direct', url: 'http://127.0.0.1:3800/mcp', apiKey: '', timeoutSec: 120 },
-  'custom-stdio': { name: 'Local Stdio MCP', id: 'custom_mcp', transport: 'stdio', mode: 'direct', command: 'node', args: [], timeoutSec: 120 }
+  tripo: { name: 'Tripo Studio', id: 'tripo', transport: 'http', mode: 'proxy', authType: 'oauth', url: 'https://msapi.tripo3d.ai/mcp', apiKey: '', oauthClientId: '', oauthClientSecret: '', oauthScope: '', timeoutSec: 180 },
+  'remote-http': { name: 'Remote HTTP MCP', id: 'remote_mcp', transport: 'http', mode: 'proxy', authType: 'bearer', url: 'https://example.com/mcp', apiKey: '', oauthClientId: '', oauthClientSecret: '', oauthScope: '', timeoutSec: 120 },
+  llamacpp: { name: 'llama.cpp Server', id: 'llamacpp', transport: 'openai-http', mode: 'direct', authType: 'none', url: 'http://127.0.0.1:8080/v1', model: '', apiKey: '', timeoutSec: 120 },
+  unsloth: { name: 'Unsloth / Strata Engine', id: 'local_llm', transport: 'openai-http', mode: 'direct', authType: 'none', url: 'http://127.0.0.1:8000/v1', model: '', apiKey: '', timeoutSec: 120 },
+  ollama: { name: 'Ollama Local', id: 'ollama', transport: 'openai-http', mode: 'direct', authType: 'none', url: 'http://127.0.0.1:11434/v1', model: '', apiKey: '', timeoutSec: 120 },
+  blender: { name: 'Blender MCP', id: 'blender', transport: 'stdio', mode: 'direct', authType: 'none', command: 'uvx', args: ['blender-mcp'], timeoutSec: 120 },
+  'custom-stdio': { name: 'Local Stdio MCP', id: 'custom_mcp', transport: 'stdio', mode: 'direct', authType: 'none', command: 'node', args: [], timeoutSec: 120 }
 };
+
+async function refreshExtOAuthStatuses() {
+  const oauthUrls = extMcpsCache
+    .filter((c) => c.transport === 'http' && c.authType === 'oauth' && c.url)
+    .map((c) => c.url);
+  if (!oauthUrls.length || !window.bridgeApi.getExternalMcpOAuthStatuses) {
+    extOAuthStatuses = {};
+    return;
+  }
+  try {
+    extOAuthStatuses = await window.bridgeApi.getExternalMcpOAuthStatuses(oauthUrls) || {};
+  } catch (e) {
+    extOAuthStatuses = {};
+  }
+}
+
+async function refreshEditorOAuthStatus() {
+  const url = el('extUrl').value.trim();
+  const statusEl = el('extOAuthStatusText');
+  const discBtn = el('btnDisconnectExtOAuth');
+  const authBtn = el('btnAuthExtOAuth');
+  if (!url || !window.bridgeApi.getExternalMcpOAuthStatus) {
+    statusEl.textContent = 'Enter the MCP Server URL, then click Authorize to sign in via your browser.';
+    discBtn.classList.add('hidden');
+    authBtn.textContent = 'Authorize (Browser Sign-In)';
+    return;
+  }
+  try {
+    const st = await window.bridgeApi.getExternalMcpOAuthStatus(url);
+    if (st && st.authorized) {
+      statusEl.textContent = st.hasRefreshToken
+        ? 'Authorized — token saved locally with automatic refresh.'
+        : 'Authorized — token saved locally.';
+      discBtn.classList.remove('hidden');
+      authBtn.textContent = 'Re-Authorize';
+    } else if (st && st.expired) {
+      statusEl.textContent = 'Session expired. Click Authorize to sign in again.';
+      discBtn.classList.remove('hidden');
+      authBtn.textContent = 'Authorize (Browser Sign-In)';
+    } else {
+      statusEl.textContent = 'Not signed in yet. Click Authorize to sign in via your browser.';
+      discBtn.classList.add('hidden');
+      authBtn.textContent = 'Authorize (Browser Sign-In)';
+    }
+  } catch (e) {
+    statusEl.textContent = 'Not signed in yet.';
+    discBtn.classList.add('hidden');
+  }
+}
+
 function syncExtTransportFields() {
   const tr = el('extTransport').value;
-  el('extHttpFields').classList.toggle('hidden', tr === 'stdio');
-  el('extStdioFields').classList.toggle('hidden', tr !== 'stdio');
-  el('extModelRow').classList.toggle('hidden', tr !== 'openai-http');
+  const authType = el('extAuthType').value;
+  const isStdio = tr === 'stdio';
+  const isOpenAi = tr === 'openai-http';
+  const isHttpOAuth = tr === 'http' && authType === 'oauth';
+  const showApiKey = isOpenAi || (tr === 'http' && authType === 'bearer');
+
+  el('extHttpFields').classList.toggle('hidden', isStdio);
+  el('extStdioFields').classList.toggle('hidden', !isStdio);
+  el('extModelRow').classList.toggle('hidden', !isOpenAi);
+  el('extAuthTypeRow').classList.toggle('hidden', isStdio || isOpenAi);
+  el('extApiKeyRow').classList.toggle('hidden', !showApiKey);
+  el('extOAuthBox').classList.toggle('hidden', !isHttpOAuth);
+  if (isHttpOAuth) {
+    refreshEditorOAuthStatus();
+  }
 }
+
 function readExtEditorConfig() {
+  const transport = el('extTransport').value;
+  const rawAuth = el('extAuthType').value;
+  const apiKey = el('extApiKey').value.trim();
+  const authType = transport === 'http'
+    ? (['none', 'bearer', 'oauth'].includes(rawAuth) ? rawAuth : 'none')
+    : (apiKey ? 'bearer' : 'none');
   return {
     name: el('extName').value.trim() || el('extId').value.trim() || 'External MCP',
     id: el('extId').value.trim() || el('extName').value.trim() || 'mcp',
-    transport: el('extTransport').value,
+    transport,
     mode: el('extMode').value === 'proxy' ? 'proxy' : 'direct',
     enabled: editingExtIndex >= 0 ? extMcpsCache[editingExtIndex].enabled !== false : true,
     url: el('extUrl').value.trim(),
+    authType,
     model: el('extModel').value.trim(),
-    apiKey: el('extApiKey').value.trim(),
+    apiKey: authType === 'oauth' ? '' : apiKey,
+    oauthClientId: el('extOAuthClientId').value.trim(),
+    oauthClientSecret: el('extOAuthClientSecret').value.trim(),
+    oauthScope: el('extOAuthScope').value.trim(),
     timeoutSec: Math.max(5, Math.min(600, Number(el('extTimeout').value) || 120)),
     command: el('extCommand').value.trim(),
     args: el('extArgs').value.trim()
@@ -3485,11 +3560,15 @@ function openExtEditor(cfg, index = -1) {
   el('extMcpEditorTitle').textContent = index >= 0 ? `Edit Connector: ${cfg.name}` : `Add Connector: ${cfg.name || 'New'}`;
   el('extName').value = cfg.name || '';
   el('extId').value = cfg.id || '';
-  el('extTransport').value = cfg.transport || 'openai-http';
+  el('extTransport').value = cfg.transport || 'http';
   el('extMode').value = cfg.mode === 'proxy' ? 'proxy' : 'direct';
   el('extUrl').value = cfg.url || '';
+  el('extAuthType').value = cfg.authType || (cfg.apiKey ? 'bearer' : 'none');
   el('extModel').value = cfg.model || '';
   el('extApiKey').value = cfg.apiKey || '';
+  el('extOAuthClientId').value = cfg.oauthClientId || '';
+  el('extOAuthClientSecret').value = cfg.oauthClientSecret || '';
+  el('extOAuthScope').value = cfg.oauthScope || '';
   el('extTimeout').value = cfg.timeoutSec || 120;
   el('extCommand').value = cfg.command || '';
   el('extArgs').value = Array.isArray(cfg.args) ? cfg.args.join(' ') : (cfg.args || '');
@@ -3508,9 +3587,18 @@ function renderExtMcpList() {
     const row = document.createElement('div');
     row.className = 'list-row';
     const targetDesc = cfg.transport === 'stdio' ? `${cfg.command} ${(cfg.args || []).join(' ')}`.trim() : (cfg.url || '(no URL)');
+    let authBadge = '';
+    if (cfg.transport === 'http' && cfg.authType === 'oauth') {
+      const st = extOAuthStatuses[cfg.url];
+      authBadge = st && st.authorized
+        ? '<span class="badge badge-ok">OAuth Connected</span>'
+        : '<span class="badge badge-warn">OAuth Sign-In Needed</span>';
+    } else if (cfg.apiKey) {
+      authBadge = '<span class="badge">API Key</span>';
+    }
     row.innerHTML = `
       <div class="list-row-main">
-        <div class="list-row-title"><strong>${escapeHtml(cfg.name)}</strong><span class="badge">${escapeHtml(cfg.id)}</span><span class="badge">${escapeHtml(cfg.transport)}</span></div>
+        <div class="list-row-title"><strong>${escapeHtml(cfg.name)}</strong><span class="badge">${escapeHtml(cfg.id)}</span><span class="badge">${escapeHtml(cfg.transport)}</span><span class="badge">${escapeHtml(cfg.mode || 'direct')}</span>${authBadge}</div>
         <div class="list-row-sub">${escapeHtml(targetDesc)}</div>
       </div>
       <div class="list-row-actions">
@@ -3519,9 +3607,9 @@ function renderExtMcpList() {
         <button class="btn btn-danger-outline btn-xs act-rm">Remove</button>
       </div>
     `;
-    row.querySelector('.act-tog').onclick = async () => { extMcpsCache[idx].enabled = cfg.enabled === false; const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; renderExtMcpList(); };
+    row.querySelector('.act-tog').onclick = async () => { extMcpsCache[idx].enabled = cfg.enabled === false; const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; await refreshExtOAuthStatuses(); renderExtMcpList(); };
     row.querySelector('.act-ed').onclick = () => openExtEditor(cfg, idx);
-    row.querySelector('.act-rm').onclick = async () => { extMcpsCache.splice(idx, 1); const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; renderExtMcpList(); showToast(`Removed ${cfg.name}`, 'info'); };
+    row.querySelector('.act-rm').onclick = async () => { extMcpsCache.splice(idx, 1); const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; await refreshExtOAuthStatuses(); renderExtMcpList(); showToast(`Removed ${cfg.name}`, 'info'); };
     listEl.appendChild(row);
   });
 }
@@ -3529,13 +3617,78 @@ el('btnOpenExternalMcps').onclick = async () => {
   const s = await window.bridgeApi.getSettings();
   extMcpsCache = Array.isArray(s.externalMcps) ? s.externalMcps.map((x) => ({ ...x })) : [];
   el('extMcpEditor').classList.add('hidden');
+  await refreshExtOAuthStatuses();
   renderExtMcpList();
   el('externalMcpsModal').classList.remove('hidden');
 };
 el('btnCloseExtMcps').onclick = () => el('externalMcpsModal').classList.add('hidden');
 el('extTransport').onchange = syncExtTransportFields;
+el('extAuthType').onchange = syncExtTransportFields;
+el('extUrl').onblur = () => {
+  if (el('extTransport').value === 'http' && el('extAuthType').value === 'oauth') {
+    refreshEditorOAuthStatus();
+  }
+};
 document.querySelectorAll('.ext-preset-btn').forEach((btn) => { btn.onclick = () => { const p = EXT_PRESETS[btn.dataset.preset]; if (p) openExtEditor({ ...p }, -1); }; });
 el('btnCancelExtEdit').onclick = () => { el('extMcpEditor').classList.add('hidden'); editingExtIndex = -1; };
+el('btnAuthExtOAuth').onclick = async () => {
+  const btn = el('btnAuthExtOAuth');
+  const st = el('extMcpTestStatus');
+  const cfg = readExtEditorConfig();
+  if (!cfg.url) {
+    st.className = 'ext-test-status err';
+    st.textContent = 'Enter a Server URL before authorizing.';
+    st.classList.remove('hidden');
+    return;
+  }
+  btn.disabled = true;
+  const origLabel = btn.textContent;
+  btn.textContent = 'Waiting for browser sign-in…';
+  st.className = 'ext-test-status';
+  st.textContent = 'Opening browser for OAuth 2.0 sign-in… Complete authorization in your browser to continue.';
+  st.classList.remove('hidden');
+  try {
+    const res = await window.bridgeApi.authorizeExternalMcp(cfg);
+    await refreshEditorOAuthStatus();
+    await refreshExtOAuthStatuses();
+    renderExtMcpList();
+    if (res && res.ok) {
+      st.textContent = 'Authorized! Testing MCP connection…';
+      const testRes = await window.bridgeApi.testExternalMcp(cfg);
+      if (testRes && testRes.ok) {
+        st.className = 'ext-test-status ok';
+        st.textContent = `Authorized & connected! Tools (${(testRes.tools || []).length}): ${(testRes.tools || []).map((t) => t.name).join(', ') || 'none'}`;
+      } else {
+        st.className = 'ext-test-status ok';
+        st.textContent = `Authorized!${testRes && testRes.error ? ' (Test note: ' + testRes.error + ')' : ''}`;
+      }
+      showToast(`Authorized ${cfg.name}`);
+    } else {
+      st.className = 'ext-test-status err';
+      st.textContent = `Authorization failed: ${(res && res.error) || 'Unknown error'}`;
+    }
+  } catch (err) {
+    st.className = 'ext-test-status err';
+    st.textContent = `Authorization failed: ${err.message || err}`;
+  } finally {
+    btn.disabled = false;
+    if (btn.textContent === 'Waiting for browser sign-in…') btn.textContent = origLabel;
+    await refreshEditorOAuthStatus();
+  }
+};
+el('btnDisconnectExtOAuth').onclick = async () => {
+  const url = el('extUrl').value.trim();
+  if (!url) return;
+  await window.bridgeApi.disconnectExternalMcpOAuth(url);
+  await refreshEditorOAuthStatus();
+  await refreshExtOAuthStatuses();
+  renderExtMcpList();
+  const st = el('extMcpTestStatus');
+  st.className = 'ext-test-status';
+  st.textContent = 'Disconnected OAuth session. Local token removed.';
+  st.classList.remove('hidden');
+  showToast('Disconnected OAuth session', 'info');
+};
 el('btnTestExtMcp').onclick = async () => {
   const st = el('extMcpTestStatus');
   st.className = 'ext-test-status';
@@ -3558,6 +3711,7 @@ el('btnSaveExtEdit').onclick = async () => {
   extMcpsCache = u.externalMcps || [];
   el('extMcpEditor').classList.add('hidden');
   editingExtIndex = -1;
+  await refreshExtOAuthStatuses();
   renderExtMcpList();
   showToast(`Saved ${cfg.name}`);
 };

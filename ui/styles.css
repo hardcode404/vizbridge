@@ -920,6 +920,9 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 .ext-test-status { margin-top: 10px; padding: 8px 10px; border-radius: 7px; font-size: 12px; background: var(--surface); border: 1px solid var(--border); }
 .ext-test-status.ok { color: var(--green); border-color: var(--green-border); }
 .ext-test-status.err { color: var(--red); border-color: var(--red-border); }
+.ext-oauth-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); }
+.badge-ok { color: var(--green); border-color: var(--green-border); }
+.badge-warn { color: var(--amber, #f59e0b); border-color: rgba(245, 158, 11, 0.35); }
 .regen-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
 .regen-item { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
 .regen-item-url { display: flex; gap: 6px; margin-top: 8px; }
