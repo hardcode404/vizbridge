@@ -7,6 +7,7 @@
     "bridge": "bridge.js"
   },
   "files": [
+    "LICENSE",
     "bridge.js",
     "cloudflared.js",
     "tunnel-manager.js",
@@ -49,19 +50,22 @@
     "local-coding-harness",
     "developer-tools"
   ],
-  "author": "Manimaran",
+  "author": "hardcode404",
+  "contributors": [
+    "Manimaran"
+  ],
   "license": "MIT",
   "engines": {
     "node": ">=18.0.0"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Manimaran-tech/bridge.git"
+    "url": "git+https://github.com/hardcode404/vizbridge.git"
   },
   "bugs": {
-    "url": "https://github.com/Manimaran-tech/bridge/issues"
+    "url": "https://github.com/hardcode404/vizbridge/issues"
   },
-  "homepage": "https://github.com/Manimaran-tech/bridge#readme",
+  "homepage": "https://github.com/hardcode404/vizbridge#readme",
   "devDependencies": {
     "electron": "^45.6.1",
     "electron-builder": "^26.18.0"
@@ -84,6 +88,7 @@
       "tailscale-tunnel.js",
       "images/vizbridge_logo.png",
       "images/vizbridge_logo.svg",
+      "LICENSE",
       "package.json"
     ],
     "win": {
