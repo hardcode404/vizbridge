@@ -3583,10 +3583,30 @@ function renderExtMcpList() {
     listEl.innerHTML = '<div class="empty-inline">No external MCPs or local LLMs configured yet.</div>';
     return;
   }
-  extMcpsCache.forEach((cfg, idx) => {
+  const ordered = extMcpsCache
+    .map((cfg, idx) => ({ cfg, idx, isEnabled: cfg.enabled !== false }))
+    .sort((a, b) => (a.isEnabled === b.isEnabled ? a.idx - b.idx : (a.isEnabled ? -1 : 1)));
+  const enabledCount = ordered.filter((item) => item.isEnabled).length;
+  const disabledCount = ordered.length - enabledCount;
+  const showGroupLabels = enabledCount > 0 && disabledCount > 0;
+  let lastGroup = null;
+
+  ordered.forEach(({ cfg, idx, isEnabled }) => {
+    const groupKey = isEnabled ? 'enabled' : 'disabled';
+    if (showGroupLabels && groupKey !== lastGroup) {
+      const lbl = document.createElement('div');
+      lbl.className = `ext-group-label${isEnabled ? ' is-on' : ''}`;
+      lbl.textContent = isEnabled ? `Enabled (${enabledCount})` : `Disabled (${disabledCount})`;
+      listEl.appendChild(lbl);
+      lastGroup = groupKey;
+    }
+
     const row = document.createElement('div');
-    row.className = 'list-row';
+    row.className = `list-row ext-mcp-row ${isEnabled ? 'is-enabled' : 'is-disabled'}`;
     const targetDesc = cfg.transport === 'stdio' ? `${cfg.command} ${(cfg.args || []).join(' ')}`.trim() : (cfg.url || '(no URL)');
+    const statusPill = isEnabled
+      ? '<span class="ext-status-pill on"><span class="ext-status-dot"></span>Enabled</span>'
+      : '<span class="ext-status-pill off"><span class="ext-status-dot"></span>Disabled</span>';
     let authBadge = '';
     if (cfg.transport === 'http' && cfg.authType === 'oauth') {
       const st = extOAuthStatuses[cfg.url];
@@ -3598,18 +3618,39 @@ function renderExtMcpList() {
     }
     row.innerHTML = `
       <div class="list-row-main">
-        <div class="list-row-title"><strong>${escapeHtml(cfg.name)}</strong><span class="badge">${escapeHtml(cfg.id)}</span><span class="badge">${escapeHtml(cfg.transport)}</span><span class="badge">${escapeHtml(cfg.mode || 'direct')}</span>${authBadge}</div>
+        <div class="list-row-title">${statusPill}<strong>${escapeHtml(cfg.name)}</strong><span class="badge">${escapeHtml(cfg.id)}</span><span class="badge">${escapeHtml(cfg.transport)}</span><span class="badge">${escapeHtml(cfg.mode || 'direct')}</span>${authBadge}</div>
         <div class="list-row-sub">${escapeHtml(targetDesc)}</div>
       </div>
       <div class="list-row-actions">
-        <button class="btn btn-ghost btn-xs act-tog">${cfg.enabled === false ? 'Enable' : 'Disable'}</button>
+        <button type="button" role="switch" aria-checked="${isEnabled ? 'true' : 'false'}" class="ext-switch act-tog${isEnabled ? ' on' : ''}" title="${isEnabled ? 'Disable connector' : 'Enable connector'}"></button>
         <button class="btn btn-secondary btn-xs act-ed">Edit</button>
         <button class="btn btn-danger-outline btn-xs act-rm">Remove</button>
       </div>
     `;
-    row.querySelector('.act-tog').onclick = async () => { extMcpsCache[idx].enabled = cfg.enabled === false; const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; await refreshExtOAuthStatuses(); renderExtMcpList(); };
+    row.querySelector('.act-tog').onclick = async () => {
+      const nextEnabled = !isEnabled;
+      extMcpsCache[idx].enabled = nextEnabled;
+      const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
+      extMcpsCache = u.externalMcps || [];
+      await refreshExtOAuthStatuses();
+      renderExtMcpList();
+      showToast(`${nextEnabled ? 'Enabled' : 'Disabled'} ${cfg.name}`, 'info');
+    };
     row.querySelector('.act-ed').onclick = () => openExtEditor(cfg, idx);
-    row.querySelector('.act-rm').onclick = async () => { extMcpsCache.splice(idx, 1); const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache }); extMcpsCache = u.externalMcps || []; await refreshExtOAuthStatuses(); renderExtMcpList(); showToast(`Removed ${cfg.name}`, 'info'); };
+    row.querySelector('.act-rm').onclick = async () => {
+      extMcpsCache.splice(idx, 1);
+      if (editingExtIndex === idx) {
+        el('extMcpEditor').classList.add('hidden');
+        editingExtIndex = -1;
+      } else if (editingExtIndex > idx) {
+        editingExtIndex--;
+      }
+      const u = await window.bridgeApi.updateSettings({ externalMcps: extMcpsCache });
+      extMcpsCache = u.externalMcps || [];
+      await refreshExtOAuthStatuses();
+      renderExtMcpList();
+      showToast(`Removed ${cfg.name}`, 'info');
+    };
     listEl.appendChild(row);
   });
 }
