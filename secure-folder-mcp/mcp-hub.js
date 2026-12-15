@@ -35,6 +35,67 @@ function normalizeOpenAiBaseUrl(rawUrl) {
   return u;
 }
 
+const RESERVED_ENV_KEYS = new Set(['BRIDGE_TOKEN', 'BRIDGE_AUTH_TOKEN', 'BRIDGE_EXTERNAL_MCPS']);
+const RESERVED_HEADER_KEYS = new Set(['host', 'content-length', 'connection', 'transfer-encoding']);
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function sanitizeEnvMap(raw) {
+  const env = {};
+  const assignEntry = (rawKey, rawVal) => {
+    const key = String(rawKey || '').trim();
+    if (!key || /[\r\n\0=]/.test(key) || RESERVED_ENV_KEYS.has(key)) return;
+    const val = rawVal === undefined || rawVal === null ? '' : String(rawVal).replace(/[\r\n\0]/g, '');
+    env[key] = val;
+  };
+  if (typeof raw === 'string') {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      assignEntry(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+    }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      assignEntry(k, v);
+    }
+  }
+  return env;
+}
+
+function sanitizeHeadersMap(raw) {
+  const headers = {};
+  const assignEntry = (rawKey, rawVal) => {
+    const key = String(rawKey || '').trim();
+    if (!key || !VALID_HEADER_NAME_RE.test(key) || RESERVED_HEADER_KEYS.has(key.toLowerCase())) return;
+    const val = rawVal === undefined || rawVal === null ? '' : String(rawVal).replace(/[\r\n\0]/g, '').trim();
+    if (!val) return;
+    headers[key] = val;
+  };
+  if (typeof raw === 'string') {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const sep = trimmed.indexOf(':');
+      if (sep <= 0) continue;
+      assignEntry(trimmed.slice(0, sep), trimmed.slice(sep + 1));
+    }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      assignEntry(k, v);
+    }
+  }
+  return headers;
+}
+
+function sanitizeHeaderName(raw, fallback = 'X-API-Key') {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned || !VALID_HEADER_NAME_RE.test(cleaned) || RESERVED_HEADER_KEYS.has(cleaned.toLowerCase())) {
+    return fallback;
+  }
+  return cleaned;
+}
+
 function sanitizeExternalMcps(list) {
   if (!Array.isArray(list)) return [];
   const seenIds = new Set();
@@ -54,22 +115,21 @@ function sanitizeExternalMcps(list) {
         ? item.args.match(/(?:[^\s"]+|"[^"]*")+/g)?.map((s) => s.replace(/^"|"$/g, '')) || []
         : [];
 
-    const env = {};
-    if (item.env && typeof item.env === 'object' && !Array.isArray(item.env)) {
-      for (const [k, v] of Object.entries(item.env)) {
-        if (k && v !== undefined && v !== null) env[String(k).trim()] = String(v);
-      }
-    }
+    const env = sanitizeEnvMap(item.env);
+    const headers = sanitizeHeadersMap(item.headers);
 
     const rawAuthType = typeof item.authType === 'string' ? item.authType.trim().toLowerCase() : '';
-    const apiKey = typeof item.apiKey === 'string' ? item.apiKey.trim() : '';
+    const apiKey = typeof item.apiKey === 'string' ? item.apiKey.replace(/[\r\n\0]/g, '').trim() : '';
+    const apiKeyHeader = sanitizeHeaderName(item.apiKeyHeader, 'X-API-Key');
     const authType = rawAuthType === 'oauth'
       ? 'oauth'
-      : rawAuthType === 'bearer'
-        ? 'bearer'
-        : rawAuthType === 'none'
-          ? 'none'
-          : (apiKey ? 'bearer' : 'none');
+      : rawAuthType === 'header'
+        ? 'header'
+        : rawAuthType === 'bearer'
+          ? 'bearer'
+          : rawAuthType === 'none'
+            ? 'none'
+            : (apiKey ? 'bearer' : 'none');
 
     out.push({
       id,
@@ -83,6 +143,8 @@ function sanitizeExternalMcps(list) {
       url: typeof item.url === 'string' ? item.url.trim() : '',
       authType,
       apiKey,
+      apiKeyHeader,
+      headers,
       oauthClientId: typeof item.oauthClientId === 'string' ? item.oauthClientId.trim() : '',
       oauthClientSecret: typeof item.oauthClientSecret === 'string' ? item.oauthClientSecret.trim() : '',
       oauthScope: typeof item.oauthScope === 'string' ? item.oauthScope.trim() : '',
@@ -375,14 +437,19 @@ class HttpMcpClient {
   }
 
   async _headers({ forceRefresh = false } = {}) {
-    const h = { Accept: 'application/json, text/event-stream' };
+    const h = {
+      Accept: 'application/json, text/event-stream',
+      ...(this.config.headers || {})
+    };
     if (this.config.authType === 'oauth') {
       const token = await getValidOAuthAccessToken(this.config.url, {
         bridgeHomeDir: this.bridgeHomeDir,
         forceRefresh
       });
       h.Authorization = `Bearer ${token}`;
-    } else if (this.config.apiKey) {
+    } else if (this.config.authType === 'header' && this.config.apiKey) {
+      h[sanitizeHeaderName(this.config.apiKeyHeader, 'X-API-Key')] = this.config.apiKey;
+    } else if (this.config.authType !== 'none' && this.config.apiKey) {
       h.Authorization = `Bearer ${this.config.apiKey}`;
     }
     if (this.sessionId) h['Mcp-Session-Id'] = this.sessionId;
@@ -494,8 +561,11 @@ class OpenAiHttpClient {
   }
 
   _headers() {
-    const h = {};
-    if (this.config.apiKey) h.Authorization = `Bearer ${this.config.apiKey}`;
+    const h = { ...(this.config.headers || {}) };
+    if (this.config.apiKey) {
+      const hasAuth = Object.keys(h).some((k) => k.toLowerCase() === 'authorization');
+      if (!hasAuth) h.Authorization = `Bearer ${this.config.apiKey}`;
+    }
     return h;
   }
 

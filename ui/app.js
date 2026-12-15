@@ -3511,19 +3511,46 @@ async function refreshEditorOAuthStatus() {
   }
 }
 
+function formatExtKeyValueLines(obj, sep = '=') {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+  return Object.entries(obj)
+    .filter(([k]) => String(k || '').trim())
+    .map(([k, v]) => `${String(k).trim()}${sep}${v === undefined || v === null ? '' : String(v)}`)
+    .join('\n');
+}
+
+function parseExtKeyValueLines(raw, sep = '=') {
+  const out = {};
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf(sep);
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + sep.length).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
 function syncExtTransportFields() {
   const tr = el('extTransport').value;
   const authType = el('extAuthType').value;
   const isStdio = tr === 'stdio';
   const isOpenAi = tr === 'openai-http';
   const isHttpOAuth = tr === 'http' && authType === 'oauth';
-  const showApiKey = isOpenAi || (tr === 'http' && authType === 'bearer');
+  const isHttpHeaderAuth = tr === 'http' && authType === 'header';
+  const showApiKey = isOpenAi || (tr === 'http' && (authType === 'bearer' || authType === 'header'));
 
   el('extHttpFields').classList.toggle('hidden', isStdio);
   el('extStdioFields').classList.toggle('hidden', !isStdio);
   el('extModelRow').classList.toggle('hidden', !isOpenAi);
   el('extAuthTypeRow').classList.toggle('hidden', isStdio || isOpenAi);
+  el('extApiKeyHeaderRow').classList.toggle('hidden', !isHttpHeaderAuth);
   el('extApiKeyRow').classList.toggle('hidden', !showApiKey);
+  if (el('extApiKeyLabel')) {
+    el('extApiKeyLabel').textContent = isHttpHeaderAuth ? 'API Key Value' : 'API Key / Bearer Token';
+  }
   el('extOAuthBox').classList.toggle('hidden', !isHttpOAuth);
   if (isHttpOAuth) {
     refreshEditorOAuthStatus();
@@ -3535,8 +3562,11 @@ function readExtEditorConfig() {
   const rawAuth = el('extAuthType').value;
   const apiKey = el('extApiKey').value.trim();
   const authType = transport === 'http'
-    ? (['none', 'bearer', 'oauth'].includes(rawAuth) ? rawAuth : 'none')
+    ? (['none', 'bearer', 'header', 'oauth'].includes(rawAuth) ? rawAuth : 'none')
     : (apiKey ? 'bearer' : 'none');
+  const apiKeyHeader = el('extApiKeyHeader').value.trim() || 'X-API-Key';
+  const headers = transport === 'stdio' ? {} : parseExtKeyValueLines(el('extHeaders').value, ':');
+  const env = transport === 'stdio' ? parseExtKeyValueLines(el('extEnv').value, '=') : {};
   return {
     name: el('extName').value.trim() || el('extId').value.trim() || 'External MCP',
     id: el('extId').value.trim() || el('extName').value.trim() || 'mcp',
@@ -3546,7 +3576,10 @@ function readExtEditorConfig() {
     url: el('extUrl').value.trim(),
     authType,
     model: el('extModel').value.trim(),
-    apiKey: authType === 'oauth' ? '' : apiKey,
+    apiKey: authType === 'oauth' || (transport === 'http' && authType === 'none') ? '' : apiKey,
+    apiKeyHeader,
+    headers,
+    env,
     oauthClientId: el('extOAuthClientId').value.trim(),
     oauthClientSecret: el('extOAuthClientSecret').value.trim(),
     oauthScope: el('extOAuthScope').value.trim(),
@@ -3565,16 +3598,22 @@ function openExtEditor(cfg, index = -1) {
   el('extUrl').value = cfg.url || '';
   el('extAuthType').value = cfg.authType || (cfg.apiKey ? 'bearer' : 'none');
   el('extModel').value = cfg.model || '';
+  el('extApiKeyHeader').value = cfg.apiKeyHeader || 'X-API-Key';
   el('extApiKey').value = cfg.apiKey || '';
+  const headersText = formatExtKeyValueLines(cfg.headers, ': ');
+  el('extHeaders').value = headersText;
+  if (el('extHeadersDetails')) el('extHeadersDetails').open = Boolean(headersText);
   el('extOAuthClientId').value = cfg.oauthClientId || '';
   el('extOAuthClientSecret').value = cfg.oauthClientSecret || '';
   el('extOAuthScope').value = cfg.oauthScope || '';
   el('extTimeout').value = cfg.timeoutSec || 120;
   el('extCommand').value = cfg.command || '';
   el('extArgs').value = Array.isArray(cfg.args) ? cfg.args.join(' ') : (cfg.args || '');
+  el('extEnv').value = formatExtKeyValueLines(cfg.env, '=');
   el('extMcpTestStatus').className = 'ext-test-status hidden';
   syncExtTransportFields();
   el('extMcpEditor').classList.remove('hidden');
+  el('extMcpEditor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 function renderExtMcpList() {
   const listEl = el('extMcpList');
@@ -3613,8 +3652,18 @@ function renderExtMcpList() {
       authBadge = st && st.authorized
         ? '<span class="badge badge-ok">OAuth Connected</span>'
         : '<span class="badge badge-warn">OAuth Sign-In Needed</span>';
+    } else if (cfg.transport === 'http' && cfg.authType === 'header' && cfg.apiKey) {
+      authBadge = `<span class="badge">${escapeHtml(cfg.apiKeyHeader || 'X-API-Key')}</span>`;
     } else if (cfg.apiKey) {
       authBadge = '<span class="badge">API Key</span>';
+    }
+    const extraHeaderCount = cfg.headers && typeof cfg.headers === 'object' ? Object.keys(cfg.headers).length : 0;
+    if (cfg.transport !== 'stdio' && extraHeaderCount > 0) {
+      authBadge += `<span class="badge">+${extraHeaderCount} Header${extraHeaderCount === 1 ? '' : 's'}</span>`;
+    }
+    const envCount = cfg.env && typeof cfg.env === 'object' ? Object.keys(cfg.env).length : 0;
+    if (cfg.transport === 'stdio' && envCount > 0) {
+      authBadge += `<span class="badge">${envCount} Env</span>`;
     }
     row.innerHTML = `
       <div class="list-row-main">

@@ -1103,7 +1103,7 @@
 
   <!-- Modal: External MCPs & Local LLMs -->
   <div id="externalMcpsModal" class="modal-backdrop hidden">
-    <div class="modal-card modal-wide">
+    <div class="modal-card modal-xl modal-ext-mcps">
       <div class="modal-header"><h3>External MCPs &amp; Local LLM Endpoints</h3></div>
       <div class="modal-body">
         <p class="muted" style="margin-bottom: 10px;">Connect local or remote MCP servers (e.g. Tripo Studio, Blender MCP) or OpenAI-compatible LLM servers (llama.cpp, Unsloth, Ollama, LM Studio) so your web AI client can use them through your single VizBridge URL.</p>
@@ -1117,7 +1117,7 @@
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="blender">+ Blender MCP</button>
           <button type="button" class="btn btn-ghost btn-xs ext-preset-btn" data-preset="custom-stdio">+ Custom Stdio MCP</button>
         </div>
-        <div id="extMcpList" class="list-stack" style="margin-top: 10px; max-height: 290px; overflow-y: auto;"></div>
+        <div id="extMcpList" class="list-stack ext-mcp-list"></div>
         <div id="extMcpEditor" class="ext-editor-box hidden">
           <div class="ext-editor-title" id="extMcpEditorTitle">Add Connector</div>
           <div class="form-grid">
@@ -1149,13 +1149,21 @@
                 <label for="extAuthType">Authentication</label>
                 <select id="extAuthType" class="select-input">
                   <option value="none">No Auth</option>
-                  <option value="bearer">API Key (Bearer)</option>
+                  <option value="bearer">API Key (Bearer Token)</option>
+                  <option value="header">API Key (Custom Header)</option>
                   <option value="oauth">OAuth 2.0 (Browser Sign-In)</option>
                 </select>
               </div>
               <div class="form-row" id="extModelRow"><label for="extModel">Model Name (optional)</label><input id="extModel" type="text" class="text-input" placeholder="Auto-detect" /></div>
-              <div class="form-row" id="extApiKeyRow"><label for="extApiKey">API Key / Bearer Token</label><input id="extApiKey" type="password" class="text-input" placeholder="Paste API key or token" /></div>
+              <div class="form-row hidden" id="extApiKeyHeaderRow"><label for="extApiKeyHeader">Header Name</label><input id="extApiKeyHeader" type="text" class="text-input" placeholder="X-API-Key" /></div>
+              <div class="form-row" id="extApiKeyRow"><label id="extApiKeyLabel" for="extApiKey">API Key / Bearer Token</label><input id="extApiKey" type="password" class="text-input" placeholder="Paste API key or token" /></div>
             </div>
+            <details id="extHeadersDetails" style="margin-top: 8px;">
+              <summary class="muted" style="font-size: 11.5px; cursor: pointer;">Custom HTTP Headers (optional — one <code>Header: Value</code> per line)</summary>
+              <div class="form-row" style="margin-top: 6px;">
+                <textarea id="extHeaders" rows="2" class="textarea-input" placeholder="X-Organization-Id: org_123&#10;X-Custom-Auth: secret_value"></textarea>
+              </div>
+            </details>
             <div id="extOAuthBox" class="ext-oauth-box hidden">
               <div class="inline-between" style="gap: 10px; flex-wrap: wrap;">
                 <div>
@@ -1181,6 +1189,10 @@
             <div class="form-grid" style="grid-template-columns: 180px 1fr;">
               <div class="form-row"><label for="extCommand">Command</label><input id="extCommand" type="text" class="text-input" placeholder="uvx" /></div>
               <div class="form-row"><label for="extArgs">Arguments</label><input id="extArgs" type="text" class="text-input" placeholder="blender-mcp" /></div>
+            </div>
+            <div class="form-row" style="margin-top: 8px;">
+              <label for="extEnv">Environment Variables / API Keys <span class="muted" style="font-weight: 400;">(optional — one <code>KEY=VALUE</code> per line)</span></label>
+              <textarea id="extEnv" rows="3" class="textarea-input" placeholder="COMFYUI_URL=http://127.0.0.1:8000&#10;GITHUB_TOKEN=ghp_..."></textarea>
             </div>
           </div>
           <div id="extMcpTestStatus" class="ext-test-status hidden"></div>

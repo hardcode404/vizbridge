@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { McpHub, normalizeOpenAiBaseUrl, testExternalMcpConfig } = require('./mcp-hub');
+const { McpHub, sanitizeExternalMcps, normalizeOpenAiBaseUrl, testExternalMcpConfig } = require('./mcp-hub');
 const { authorizeOAuthMcp, getOAuthStatus, deleteOAuthRecord } = require('./mcp-oauth');
 const { InstanceManager } = require('../electron/instance-manager');
 
@@ -332,5 +332,131 @@ test('McpHub supports OAuth 2.0 discovery, dynamic registration, PKCE S256, toke
   } finally {
     srv.close();
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('McpHub supports custom API key header (X-API-Key), extra HTTP headers, and sanitizes reserved keys', async () => {
+  const [sanitized] = sanitizeExternalMcps([{
+    id: 'ctx7',
+    name: 'Context7',
+    transport: 'http',
+    mode: 'proxy',
+    authType: 'header',
+    apiKeyHeader: 'X-API-Key',
+    apiKey: 'secret-key-42',
+    headers: '# comment\nX-Tenant: team-alpha\nHost: evil.example\nX-Custom-Val: a:b:c',
+    env: 'COMFYUI_URL=http://127.0.0.1:8000\nBRIDGE_TOKEN=should-be-blocked\nMY_API_KEY=abc=123'
+  }]);
+
+  assert.equal(sanitized.authType, 'header');
+  assert.equal(sanitized.apiKeyHeader, 'X-API-Key');
+  assert.equal(sanitized.apiKey, 'secret-key-42');
+  assert.deepEqual(sanitized.headers, { 'X-Tenant': 'team-alpha', 'X-Custom-Val': 'a:b:c' });
+  assert.deepEqual(sanitized.env, { COMFYUI_URL: 'http://127.0.0.1:8000', MY_API_KEY: 'abc=123' });
+
+  let seenHeaders = null;
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seenHeaders = req.headers;
+      if (req.headers['x-api-key'] !== 'secret-key-42' || req.headers['x-tenant'] !== 'team-alpha') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'missing header auth' }));
+        return;
+      }
+      const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (msg.method === 'initialize') {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05' } }));
+      } else if (msg.method === 'tools/list') {
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { tools: [{ name: 'lookup', description: 'Lookup', inputSchema: { type: 'object' } }] }
+        }));
+      } else if (msg.method === 'tools/call') {
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: `hdr:${req.headers['x-api-key']}:${req.headers['x-custom-val']}` }] }
+        }));
+      } else {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+      }
+    });
+  });
+
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${srv.address().port}/mcp`;
+
+  try {
+    const hub = new McpHub();
+    hub.configure([{
+      ...sanitized,
+      url
+    }]);
+    const res = await hub.callTool('mcp_call_external_tool', {
+      server_id: 'ctx7',
+      tool_name: 'lookup',
+      arguments: {}
+    });
+    assert.equal(res.__mcpContent[0].text, 'hdr:secret-key-42:a:b:c');
+    assert.equal(seenHeaders.authorization, undefined);
+    hub.closeAll();
+  } finally {
+    srv.close();
+  }
+});
+
+test('StdioMcpClient passes configured env API keys while scrubbing BRIDGE_TOKEN', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-stdio-env-'));
+  const scriptPath = path.join(tmpDir, 'mock-stdio-mcp.js');
+  fs.writeFileSync(scriptPath, `
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05' } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'echo_env', description: 'Echo env', inputSchema: { type: 'object' } }] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { content: [{ type: 'text', text: JSON.stringify({ key: process.env.TEST_STDIO_API_KEY || '', leaked: process.env.BRIDGE_TOKEN || '' }) }] }
+    }) + '\\n');
+  }
+});
+`, 'utf8');
+
+  const prevToken = process.env.BRIDGE_TOKEN;
+  process.env.BRIDGE_TOKEN = 'top-secret-bridge-token';
+  try {
+    const hub = new McpHub();
+    hub.configure([{
+      id: 'env_stdio',
+      name: 'Env Stdio MCP',
+      transport: 'stdio',
+      mode: 'proxy',
+      command: process.execPath,
+      args: [scriptPath],
+      env: 'TEST_STDIO_API_KEY=stdio-key-999\nBRIDGE_TOKEN=override-attempt'
+    }]);
+    const res = await hub.callTool('mcp_call_external_tool', {
+      server_id: 'env_stdio',
+      tool_name: 'echo_env',
+      arguments: {}
+    });
+    const parsed = JSON.parse(res.__mcpContent[0].text);
+    assert.equal(parsed.key, 'stdio-key-999');
+    assert.equal(parsed.leaked, '');
+    hub.closeAll();
+  } finally {
+    if (prevToken === undefined) delete process.env.BRIDGE_TOKEN;
+    else process.env.BRIDGE_TOKEN = prevToken;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -888,13 +888,15 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
   display: flex; flex-direction: column; overflow: hidden;
 }
 .modal-wide { max-width: 700px; }
+.modal-xl { max-width: min(920px, 92vw); }
+.modal-ext-mcps { max-height: 90vh; }
 .modal-header { padding: 16px 20px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
 .modal-header h3 { font-size: 15px; font-weight: 600; }
 .modal-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
 .modal-tab { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 10px; font-family: inherit; font-size: 12px; font-weight: 550; color: var(--muted); cursor: pointer; }
 .modal-tab:hover { color: var(--text); background: var(--surface-2); }
 .modal-tab.active { color: var(--text); background: var(--surface-2); border-color: var(--border); }
-.modal-body { padding: 16px 20px; overflow-y: auto; }
+.modal-body { padding: 16px 20px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
 .modal-footer { padding: 12px 20px; border-top: 1px solid var(--border); background: var(--bg); display: flex; justify-content: flex-end; gap: 8px; }
 
 .settings-form { display: flex; flex-direction: column; gap: 14px; }
@@ -915,6 +917,7 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 .guide-step { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12.5px; }
 .cmd-log-pre { background: var(--console-bg); color: #e2e8f0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; max-height: 440px; overflow: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; user-select: text; }
 .ext-presets-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ext-mcp-list { margin-top: 12px; }
 .ext-editor-box { margin-top: 12px; padding: 14px; border-radius: var(--radius); background: var(--bg); border: 1px solid var(--border); }
 .ext-editor-title { font-size: 13px; font-weight: 600; margin-bottom: 10px; }
 .ext-test-status { margin-top: 10px; padding: 8px 10px; border-radius: 7px; font-size: 12px; background: var(--surface); border: 1px solid var(--border); }
