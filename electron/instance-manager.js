@@ -2474,8 +2474,7 @@ class InstanceManager extends EventEmitter {
       inst.serverProcess?.send({
         type: 'update-folders',
         folders: this._getActiveFolders(inst),
-        activeFolder: inst.config.projectDir,
-        forceActive: true
+        activeFolder: inst.config.projectDir
       });
     } catch (e) {}
     this._emitState(id);

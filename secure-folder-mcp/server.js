@@ -1908,8 +1908,6 @@ function validateAndResolve(requestedPath, allowNonExistent = false, options = {
     }
 
     if (strictMultiFolderWrite && activeFolders.length > 1 && !prefixMatch) {
-      const sid = getCurrentMcpSessionId();
-      const hasExplicitSession = Boolean(sid && sid !== 'default');
       const otherFolders = activeFolders.filter((f) => f.toLowerCase() !== sessionRoot.toLowerCase());
       const otherFileHits = otherFolders.filter((f) => {
         const cand = path.resolve(f, requestedPath);
@@ -1917,33 +1915,24 @@ function validateAndResolve(requestedPath, allowNonExistent = false, options = {
       });
       const relDir = path.dirname(cleanRel);
       const hasSubdir = relDir && relDir !== '.';
-      const defaultParentExists = hasSubdir ? fs.existsSync(path.resolve(sessionRoot, relDir)) : true;
       const otherParentHits = hasSubdir
         ? otherFolders.filter((f) => {
             const candDir = path.resolve(f, relDir);
             return isInsideRoot(candDir) && fs.existsSync(candDir);
           })
         : [];
-
-      const shouldBlockStatelessHttp = Boolean(httpPort && !hasExplicitSession);
-      const belongsToOtherFolder = !fs.existsSync(defaultCandidate) && (
-        otherFileHits.length > 0 || (!defaultParentExists && otherParentHits.length > 0)
+      const allFileHits = activeFolders.filter((f) => {
+        const cand = path.resolve(f, requestedPath);
+        return isInsideRoot(cand) && fs.existsSync(cand);
+      });
+      const suggestedBase = path.basename(
+        otherFileHits[0] || allFileHits[0] || otherParentHits[0] || sessionRoot
       );
-
-      if (shouldBlockStatelessHttp || belongsToOtherFolder) {
-        const allFileHits = activeFolders.filter((f) => {
-          const cand = path.resolve(f, requestedPath);
-          return isInsideRoot(cand) && fs.existsSync(cand);
-        });
-        const suggestedBase = path.basename(
-          otherFileHits[0] || allFileHits[0] || otherParentHits[0] || sessionRoot
-        );
-        const folderNames = activeFolders.map((f) => path.basename(f)).join(', ');
-        throw new Error(
-          `Ambiguous write path "${requestedPath}": ${activeFolders.length} workspace folders are active (${folderNames}). ` +
-          `Prefix the path with "<folderName>/${cleanRel}" (e.g. "${suggestedBase}/${cleanRel}") or use an absolute path so parallel chats never write into the wrong folder.`
-        );
-      }
+      const folderNames = activeFolders.map((f) => path.basename(f)).join(', ');
+      throw new Error(
+        `Ambiguous write path "${requestedPath}": ${activeFolders.length} workspace folders are active (${folderNames}). ` +
+        `Prefix the path with "<folderName>/${cleanRel}" (e.g. "${suggestedBase}/${cleanRel}") or use an absolute path so parallel chats never write into the wrong folder.`
+      );
     }
 
     if (fs.existsSync(defaultCandidate)) {
