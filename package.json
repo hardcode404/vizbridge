@@ -37,7 +37,9 @@
     "test:attach": "node --test secure-folder-mcp/test_attach_input.js",
     "test:policy": "node --test secure-folder-mcp/test_command_policy.js",
     "test:cloudflared": "node --test cloudflared.test.js",
-    "test:tunnel": "node --test tunnel-manager.test.js"
+    "test:tunnel": "node --test tunnel-manager.test.js",
+    "test:chrome-ext": "node --test electron/chrome-extension-manager.test.js",
+    "test:notifier": "node --test electron/desktop-notifier.test.js"
   },
   "keywords": [
     "mcp",
@@ -80,12 +82,14 @@
       "output": "dist"
     },
     "asarUnpack": [
-      "secure-folder-mcp/**"
+      "secure-folder-mcp/**",
+      "chrome-extension/**"
     ],
     "files": [
       "electron/**",
       "ui/**",
       "secure-folder-mcp/**",
+      "chrome-extension/**",
       "cloudflared.js",
       "tunnel-manager.js",
       "tailscale-tunnel.js",

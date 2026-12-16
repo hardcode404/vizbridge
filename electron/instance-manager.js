@@ -18,6 +18,7 @@ const {
   getTailscaleStatus,
   createTailscaleTunnelManager
 } = require('../tailscale-tunnel');
+const { sanitizePreset } = require('./desktop-notifier');
 const { hashPassword } = require('./lan-server');
 const { sanitizeExternalMcps, testExternalMcpConfig } = require('../secure-folder-mcp/mcp-hub');
 const {
@@ -86,6 +87,12 @@ const DEFAULT_SETTINGS = {
   enableBrowserTool: true,
   browserAllowExternalUrls: false,
   screenshotResolution: '720p',
+  desktopNotificationsEnabled: true,
+  desktopNotificationSound: true,
+  desktopNotificationPreset: 'marimba',
+  desktopNotificationDonePreset: 'cadence',
+  desktopNotificationVolume: 65,
+  notifyInternalApprovals: true,
   externalMcps: []
 };
 
@@ -350,6 +357,12 @@ class InstanceManager extends EventEmitter {
       screenshotResolution: ['480p', '720p', '1080p'].includes(raw.screenshotResolution)
         ? raw.screenshotResolution
         : DEFAULT_SETTINGS.screenshotResolution,
+      desktopNotificationsEnabled: raw.desktopNotificationsEnabled !== false,
+      desktopNotificationSound: raw.desktopNotificationSound !== false,
+      desktopNotificationPreset: sanitizePreset(raw.desktopNotificationPreset, DEFAULT_SETTINGS.desktopNotificationPreset),
+      desktopNotificationDonePreset: sanitizePreset(raw.desktopNotificationDonePreset, DEFAULT_SETTINGS.desktopNotificationDonePreset),
+      desktopNotificationVolume: Math.min(100, Math.max(10, Number(raw.desktopNotificationVolume) || DEFAULT_SETTINGS.desktopNotificationVolume)),
+      notifyInternalApprovals: raw.notifyInternalApprovals !== false,
       externalMcps: sanitizeExternalMcps(raw.externalMcps || [])
     };
   }
@@ -1667,18 +1680,25 @@ class InstanceManager extends EventEmitter {
     const id = inst.config.id;
 
     if (msg.type === 'approval-request') {
-      inst.approvals.push({
+      const approval = {
         id: msg.id,
         action: String(msg.action || 'Action'),
         detail: String(msg.detail || ''),
         reason: String(msg.reason || ''),
         commandPrefix: String(msg.commandPrefix || ''),
         receivedAt: Date.now()
-      });
+      };
+      inst.approvals.push(approval);
       this._emitState(id);
+      this.emit('approval-requested', {
+        instanceId: id,
+        instanceName: inst.config.name || path.basename(inst.config.projectDir) || 'Workspace',
+        approval
+      });
     } else if (msg.type === 'approval-cancel') {
       inst.approvals = inst.approvals.filter((a) => a.id !== msg.id);
       this._emitState(id);
+      this.emit('approval-resolved', { instanceId: id, approvalId: msg.id, reason: 'cancelled' });
     } else if (msg.type === 'approval-mode' && msg.mode) {
       inst.config.approvalMode = msg.mode;
       this._savePersistedInstances();
@@ -2266,6 +2286,7 @@ class InstanceManager extends EventEmitter {
       `${approved ? 'APPROVED' : 'DENIED'}: ${req.action} — ${req.detail}`
     );
     this._emitState(id);
+    this.emit('approval-resolved', { instanceId: id, approvalId: req.id, approved: Boolean(approved) });
     return true;
   }
 
@@ -2715,6 +2736,62 @@ class InstanceManager extends EventEmitter {
     if (!folderPath || !checkpointId) return null;
     const comp = this._getCompactorFor(folderPath);
     return comp.getCheckpointContent(checkpointId, folderPath);
+  }
+
+  saveConversationContext(id, { folderPath, checkpointId, conversationId, title, content } = {}) {
+    const inst = id ? this.instances.get(id) : null;
+    const conv = inst && conversationId ? inst.conversations.get(conversationId) : null;
+    const isAllScope = conv && String(conv.folder || '').toLowerCase() === 'all';
+    const rawFolder = folderPath && String(folderPath).toLowerCase() !== 'all'
+      ? folderPath
+      : ((!isAllScope && conv && conv.folder) ? conv.folder : (inst ? inst.config.projectDir : ''));
+    if (!rawFolder) {
+      throw new Error('Workspace folder is required to save conversation context.');
+    }
+    const storageFolder = path.resolve(String(rawFolder));
+    const targetId = String(checkpointId || (conv && (conv.latestCheckpointId || conv.id)) || conversationId || '').trim();
+    if (!targetId) {
+      throw new Error('Conversation or checkpoint ID is required.');
+    }
+
+    const comp = this._getCompactorFor(storageFolder);
+    const detail = comp.saveCheckpointContent(
+      targetId,
+      content,
+      {
+        conversationId: conversationId || (conv && conv.id) || '',
+        title: title || (conv && conv.title) || '',
+        shortId: conv && /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id) ? conv.id.toUpperCase() : undefined,
+        folder: storageFolder
+      },
+      storageFolder
+    );
+
+    this._invalidateCheckpointCache(storageFolder);
+    if (inst) {
+      if (conv) {
+        conv.latestCheckpointId = detail.id;
+        conv.latestShortId = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id)
+          ? conv.id.toUpperCase()
+          : (detail.shortId || conv.latestShortId || '');
+        if (detail.summaryPreview) conv.summaryPreview = detail.summaryPreview;
+        conv.updatedAt = detail.createdAt || Date.now();
+        this._saveConversationsForInstance(inst);
+      } else {
+        for (const c of inst.conversations.values()) {
+          if (c.latestCheckpointId === detail.id || c.id === detail.conversationId) {
+            if (detail.summaryPreview) c.summaryPreview = detail.summaryPreview;
+            c.updatedAt = detail.createdAt || Date.now();
+            this._saveConversationsForInstance(inst);
+            break;
+          }
+        }
+      }
+      this._pushLog(inst, 'system', 'info', `Saved edited context for ${detail.shortId || detail.id}`);
+      this._emitState(inst.config.id);
+    }
+
+    return { ok: true, detail };
   }
 
   deleteCheckpoint(id, folderPath, checkpointId) {

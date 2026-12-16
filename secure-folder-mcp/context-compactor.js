@@ -655,6 +655,72 @@ function createContextCompactor(options = {}) {
     }
   }
 
+  function saveCheckpointContent(id, content, opts = {}, rootPath) {
+    const rawId = String(id || (opts && opts.conversationId) || '').trim();
+    if (!/^[0-9A-Za-z_-]{2,64}$/.test(rawId)) {
+      throw new Error('Invalid conversation or checkpoint ID.');
+    }
+    const text = String(content == null ? '' : content);
+    if (!text.trim()) {
+      throw new Error('Context content cannot be empty.');
+    }
+    if (text.length > 512000) {
+      throw new Error('Context content exceeds 512 KB limit.');
+    }
+
+    const targetRoot = rootPath || (opts && opts.folder) || getRoot();
+    const dir = storeDirFor(targetRoot);
+    fs.mkdirSync(dir, { recursive: true });
+    const existingEntries = readIndex(dir);
+    const existing = resolveEntry(existingEntries, rawId)
+      || (opts && opts.conversationId ? resolveEntry(existingEntries, opts.conversationId) : null);
+
+    const fileId = existing ? existing.id : rawId;
+    const parsed = parseMetaFromMarkdown(fileId, text);
+    const convId = String(
+      (existing && existing.conversationId) ||
+      (opts && opts.conversationId) ||
+      parsed.conversationId ||
+      fileId
+    ).trim();
+    const shortId = (existing && existing.shortId)
+      || (opts && opts.shortId)
+      || (convId && /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(convId) ? convId.toUpperCase() : parsed.shortId || makeShortId(fileId));
+
+    const firstParagraph = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && !l.startsWith('#') && !l.startsWith('- ') && !l.startsWith('---')) || '';
+    const summaryPreview = parsed.summaryPreview || clip(firstParagraph.replace(/\s+/g, ' '), 180);
+    const title = String(
+      (opts && opts.title) ||
+      (existing && existing.title) ||
+      parsed.title ||
+      fileId
+    ).trim().slice(0, 140);
+
+    const file = path.join(dir, `${fileId}.md`);
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, text, 'utf-8');
+    fs.renameSync(tmp, file);
+
+    const meta = {
+      id: fileId,
+      shortId,
+      title,
+      conversationId: convId,
+      folder: targetRoot,
+      createdAt: now(),
+      tokensBefore: (existing && existing.tokensBefore) || 0,
+      summaryPreview
+    };
+
+    const nextEntries = existingEntries.filter((e) => e.id !== fileId);
+    nextEntries.push(meta);
+    writeIndex(dir, nextEntries);
+    return { ...meta, content: text };
+  }
+
   function deleteCheckpoint(id, rootPath) {
     if (!/^[0-9A-Za-z_-]+$/.test(String(id || ''))) return false;
     const dir = storeDirFor(rootPath);
@@ -772,6 +838,7 @@ function createContextCompactor(options = {}) {
     listCheckpoints,
     listCheckpointEntries,
     getCheckpointContent,
+    saveCheckpointContent,
     deleteCheckpoint,
     deleteConversationEntries,
     importCheckpoint,

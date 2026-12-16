@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld('bridgeApi', {
     ipcRenderer.invoke('bridge:restore-archived-conversation', { archiveId, targetInstanceId, addFolder }),
   deleteArchivedConversation: (archiveId) => ipcRenderer.invoke('bridge:delete-archived-conversation', archiveId),
   getCheckpointDetail: (folderPath, checkpointId) => ipcRenderer.invoke('bridge:get-checkpoint-detail', { folderPath, checkpointId }),
+  saveConversationContext: (payload) => ipcRenderer.invoke('bridge:save-conversation-context', payload),
   deleteCheckpoint: (id, folderPath, checkpointId) => ipcRenderer.invoke('bridge:delete-checkpoint', { id, folderPath, checkpointId }),
   resetContextMeter: (id, conversationId = '') => ipcRenderer.invoke('bridge:reset-context-meter', { id, conversationId }),
   pickBrandIcon: () => ipcRenderer.invoke('bridge:pick-brand-icon'),
@@ -93,6 +94,11 @@ contextBridge.exposeInMainWorld('bridgeApi', {
   disconnectExternalMcpOAuth: (url) => ipcRenderer.invoke('bridge:disconnect-external-mcp-oauth', url),
   getExternalMcpOAuthStatus: (url) => ipcRenderer.invoke('bridge:get-external-mcp-oauth-status', url),
   getExternalMcpOAuthStatuses: (urls) => ipcRenderer.invoke('bridge:get-external-mcp-oauth-statuses', urls),
+  getChromeExtensionInfo: () => ipcRenderer.invoke('bridge:get-chrome-extension-info'),
+  syncChromeExtension: () => ipcRenderer.invoke('bridge:sync-chrome-extension'),
+  openBrowserExtensions: (browserId = '') => ipcRenderer.invoke('bridge:open-browser-extensions', browserId),
+  getNotifierStatus: () => ipcRenderer.invoke('bridge:get-notifier-status'),
+  testDesktopToast: (opts = {}) => ipcRenderer.invoke('bridge:test-desktop-toast', opts),
 
   onInstanceUpdated: (cb) => {
     const handler = (_e, data) => cb(data);
@@ -128,5 +134,10 @@ contextBridge.exposeInMainWorld('bridgeApi', {
     const handler = (_e, msg) => cb(msg);
     ipcRenderer.on('bridge:global-status', handler);
     return () => ipcRenderer.removeListener('bridge:global-status', handler);
+  },
+  onFocusInstance: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on('bridge:focus-instance', handler);
+    return () => ipcRenderer.removeListener('bridge:focus-instance', handler);
   }
 });

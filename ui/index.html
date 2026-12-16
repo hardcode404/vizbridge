@@ -1035,13 +1035,89 @@
             <label for="setScreenshotRes">Headless Browser Screenshot Resolution</label>
             <select id="setScreenshotRes" class="select-input">
               <option value="720p">720p (1280×720) — Balanced Default</option>
-              <option value="1080p">1080p (1920×1080) — High Detail</option>
+              <option value="1080p">1920×1080 (1080p) — High Detail</option>
               <option value="480p">480p (854×480) — Fast / Low Token Usage</option>
             </select>
           </div>
           <div class="form-row">
             <label class="checkbox-label"><input id="chkEnableBrowser" type="checkbox" /> Enable Headless Browser &amp; Screenshot Tools (Edge / Chrome)</label>
             <label class="checkbox-label"><input id="chkAllowExternalUrls" type="checkbox" /> Allow Browser to visit external URLs (outside localhost)</label>
+          </div>
+
+          <div class="ag-group" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; margin-top: 8px;">
+            <div class="inline-between">
+              <div>
+                <div class="ag-label">Desktop Toast &amp; Sound Alerts (VizBridge Overlay)</div>
+                <div class="ag-sub">Always-on-top desktop toast rendered directly by VizBridge (bypasses Windows Action Center quirks). Used for both <strong>internal VizBridge approvals</strong> and the <strong>Chrome/Edge Chat Notifier</strong>.</div>
+              </div>
+              <span id="notifierStatusBadge" class="status-cluster online">Ready</span>
+            </div>
+
+            <div class="form-row" style="gap: 6px;">
+              <label class="checkbox-label"><input id="chkDesktopNotifEnabled" type="checkbox" /> Enable VizBridge always-on-top desktop toasts</label>
+              <label class="checkbox-label"><input id="chkNotifyInternalApprovals" type="checkbox" /> Notify on internal VizBridge approvals (deletes, risky commands, reviews)</label>
+              <label class="checkbox-label"><input id="chkDesktopNotifSound" type="checkbox" /> Play sound alert with desktop toasts</label>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-row">
+                <label for="setDesktopNotifPreset">Approval Sound</label>
+                <select id="setDesktopNotifPreset" class="select-input">
+                  <option value="marimba">Marimba (Warm Wood · Default)</option>
+                  <option value="cadence">Cadence (Soft Chord)</option>
+                  <option value="kalimba">Kalimba (Thumb Pluck)</option>
+                  <option value="ripple">Ripple (Deep Drop)</option>
+                  <option value="bowl">Bowl (Warm Hum)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="setDesktopNotifDonePreset">Response Finished Sound</label>
+                <select id="setDesktopNotifDonePreset" class="select-input">
+                  <option value="cadence">Cadence (Soft Chord · Default)</option>
+                  <option value="marimba">Marimba (Warm Wood)</option>
+                  <option value="kalimba">Kalimba (Thumb Pluck)</option>
+                  <option value="ripple">Ripple (Deep Drop)</option>
+                  <option value="bowl">Bowl (Warm Hum)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="ag-row" style="padding: 6px 2px;">
+              <div style="min-width: 110px;">
+                <div class="ag-label">Alert Volume</div>
+                <div class="ag-sub">10% – 100%</div>
+              </div>
+              <div class="inline-row" style="flex: 1; justify-content: flex-end; gap: 10px;">
+                <input id="setDesktopNotifVolume" type="range" min="10" max="100" step="5" value="65" class="scale-slider" style="max-width: 180px;" />
+                <span id="setDesktopNotifVolumeVal" class="mono-val" style="min-width: 38px; text-align: right;">65%</span>
+                <button id="btnTestApprovalToast" type="button" class="btn btn-secondary btn-xs">Test Approval</button>
+                <button id="btnTestDoneToast" type="button" class="btn btn-secondary btn-xs">Test Finished</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ag-group" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; margin-top: 8px;">
+            <div class="inline-between">
+              <div>
+                <div class="ag-label">AI Chat Approval Notifier (Chrome / Edge Extension)</div>
+                <div class="ag-sub">Read-only browser extension that sends alerts straight to VizBridge Desktop Toast whenever <strong>Gemini</strong>, <strong>Claude</strong>, or <strong>ChatGPT</strong> waits for tool approval (<strong>Always allow</strong> / <strong>Allow</strong>) or finishes a response. Click the toast to jump straight back to that tab.</div>
+              </div>
+              <span id="chromeExtStatusBadge" class="status-cluster online">Ready</span>
+            </div>
+            <div class="ag-row" style="padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);">
+              <div style="min-width: 0; overflow: hidden;">
+                <div class="muted" style="font-size: 11px;">Auto-Synced Extension Folder</div>
+                <code id="chromeExtPathText" class="mono" style="font-size: 11.5px; color: var(--text); word-break: break-all;">~/.vizbridge/chrome-extension</code>
+              </div>
+              <div class="inline-row" style="flex-shrink: 0;">
+                <button id="btnCopyChromeExtPath" type="button" class="btn btn-secondary btn-xs">Copy Path</button>
+                <button id="btnOpenChromeExtFolder" type="button" class="btn btn-ghost btn-xs">Open Folder</button>
+                <button id="btnOpenChromeExtSetup" type="button" class="btn btn-primary btn-xs">Setup Extension…</button>
+              </div>
+            </div>
+            <div class="muted" style="font-size: 11.5px;">
+              100% read-only (never clicks or modifies AI chat pages). VizBridge keeps this folder synced automatically whenever you update the app.
+            </div>
           </div>
         </div>
       </div>
@@ -1086,6 +1162,49 @@
         </div>
       </div>
       <div class="modal-footer"><button id="btnCloseTsGuide" type="button" class="btn btn-primary">Close</button></div>
+    </div>
+  </div>
+
+  <!-- Modal: Chrome / Edge Notifier Extension Setup -->
+  <div id="chromeExtGuideModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header"><h3>Setup AI Chat Approval Notifier Extension</h3></div>
+      <div class="modal-body">
+        <div class="guide-status-box">
+          <div id="chromeExtGuideStatus"><strong>Status:</strong> <span class="muted">Checking synced extension files…</span></div>
+          <div class="inline-row">
+            <button id="btnGuideSyncChromeExt" type="button" class="btn btn-secondary btn-sm">Sync Files</button>
+            <button id="btnGuideCopyChromeExt" type="button" class="btn btn-secondary btn-sm">Copy Path</button>
+            <button id="btnGuideOpenChromeExtFolder" type="button" class="btn btn-secondary btn-sm">Open Folder</button>
+          </div>
+        </div>
+
+        <div class="ag-group" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;">
+          <div class="ag-label">Quick Launch Browser Extensions Page</div>
+          <div class="ag-sub">Clicking a button below automatically copies the extension folder path to your clipboard and opens your browser's Extensions page.</div>
+          <div id="chromeExtBrowserBtns" class="inline-row" style="flex-wrap: wrap; gap: 8px; margin-top: 2px;"></div>
+        </div>
+
+        <div class="guide-steps">
+          <div class="guide-step">
+            <strong>1. Open Your Browser's Extensions Page</strong>
+            <p class="muted" style="margin-top:4px;">Click one of the detected browser buttons above, or open <code>chrome://extensions</code> (or <code>edge://extensions</code>) manually. The folder path <code id="chromeExtStepPath">~/.vizbridge/chrome-extension</code> is copied to your clipboard.</p>
+          </div>
+          <div class="guide-step">
+            <strong>2. Turn On Developer Mode</strong>
+            <p class="muted" style="margin-top:4px;">Toggle <strong>Developer mode</strong> ON in the top-right corner (or left sidebar in Edge) to reveal the unpacked extension button.</p>
+          </div>
+          <div class="guide-step">
+            <strong>3. Click "Load unpacked" &amp; Paste Path</strong>
+            <p class="muted" style="margin-top:4px;">Click <strong>Load unpacked</strong>, press <code>Ctrl+V</code> in the folder dialog address bar, press <strong>Enter</strong>, and click <strong>Select Folder</strong>. Pin the extension to adjust sound, volume, or test notifications anytime.</p>
+          </div>
+          <div class="guide-step">
+            <strong>4. Automatic Updates &amp; Safety</strong>
+            <p class="muted" style="margin-top:4px;">VizBridge automatically keeps this folder up to date on startup. The extension is strictly <strong>read-only</strong>: it watches <strong>Gemini</strong>, <strong>Claude</strong>, and <strong>ChatGPT</strong> for tool approval prompts (<code>Always allow</code> / <code>Allow</code>), plays a chime, and fires a clickable Windows notification without clicking or altering the page.</p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer"><button id="btnCloseChromeExtGuide" type="button" class="btn btn-primary">Done</button></div>
     </div>
   </div>
 

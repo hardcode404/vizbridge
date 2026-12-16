@@ -43,6 +43,8 @@ const state = {
   })(),
   rightTab: 'md', // 'md' | 'changes' | 'plan'
   rightPreview: null, // { kind: 'conv'|'checkpoint'|'rule'|'skill'|'archive', id, data, folder, markdown }
+  rightContextEditing: false,
+  rightContextDraft: '',
   expandedDiffSteps: new Set(),
   stepDiffCache: new Map(), // `${convId}:${stepId}` -> snapshot
   convSelectMode: false,
@@ -1194,6 +1196,7 @@ function renderConversationsTab(inst) {
             <div class="card-actions">
               <button class="btn-calm btn-pin-conv ${isPinned ? 'pinned' : ''}" title="${isPinned ? 'Unpin this conversation' : 'Pin so MCP edits automatically attach to this conversation'}">${isPinned ? 'Unpin' : 'Pin'}</button>
               <button class="btn-calm btn-copy-resume">Copy Resume Prompt</button>
+              <button class="btn-calm btn-edit-context" title="Edit living conversation context Markdown">Edit Context</button>
               ${plan.length ? `<button class="btn-calm btn-open-plan" title="View plan checklist in preview">Plan (${donePlanCount}/${plan.length})</button>` : ''}
               <button class="btn-calm btn-open-changes" title="View file changes, inline diffs & rollback">Changes (${steps.length})</button>
               <button class="btn-calm btn-rename-conv">Rename</button>
@@ -1257,6 +1260,13 @@ function renderConversationsTab(inst) {
       flashCopiedButton(copyBtn);
       showToast('Resume prompt copied');
     };
+    const editCtxBtn = card.querySelector('.btn-edit-context');
+    if (editCtxBtn) {
+      editCtxBtn.onclick = (e) => {
+        e.stopPropagation();
+        openConversationPreview(inst, conv, 'md', { startEditing: true });
+      };
+    }
     card.querySelector('.btn-open-changes').onclick = (e) => {
       e.stopPropagation();
       openConversationPreview(inst, conv, 'changes');
@@ -1308,24 +1318,109 @@ function renderConversationsTab(inst) {
 // ==========================================
 // RIGHT PREVIEW SIDEBAR (Antigravity Markdown + Inline Diffs + Plan)
 // ==========================================
-async function openCheckpointPreview(folderPath, checkpointId) {
+function buildEditableContextTemplate(conv, storageFolder) {
+  const brand = (state.settings && state.settings.brandTitle) || 'VizBridge';
+  const cid = (conv && conv.id) || 'CONV-NEW';
+  const title = (conv && conv.title) || cid;
+  return [
+    `# ${brand} context checkpoint ${cid}`,
+    '',
+    `- Resume ID: ${cid}`,
+    `- Created: ${new Date().toISOString()}`,
+    `- Project: ${storageFolder || ''}`,
+    `- Title: ${title}`,
+    `- Conversation: ${cid}`,
+    '',
+    '## Summary',
+    '',
+    '',
+    '## Next steps',
+    '- ',
+    '',
+    '## Key files',
+    '- ',
+    ''
+  ].join('\n');
+}
+
+async function saveActiveRightContextEdit() {
+  const p = state.rightPreview;
+  if (!p || (p.kind !== 'conv' && p.kind !== 'checkpoint')) return;
+  if (typeof window.bridgeApi.saveConversationContext !== 'function') {
+    showToast('Context editing API unavailable — restart VizBridge', 'error');
+    return;
+  }
+  const content = String(state.rightContextDraft || '');
+  if (!content.trim()) {
+    showToast('Context cannot be empty', 'error');
+    return;
+  }
+  const inst = getSelectedInstance();
+  const instId = p.instId || (inst ? inst.id : '');
+  const isConv = p.kind === 'conv';
+  const liveConv = isConv && inst
+    ? ((inst.conversations || []).find((c) => c.id === p.id) || p.data)
+    : null;
+  const checkpointId = isConv
+    ? ((liveConv && (liveConv.latestCheckpointId || liveConv.id)) || p.id)
+    : p.id;
+  const conversationId = isConv
+    ? p.id
+    : ((p.data && p.data.conversationId) || '');
+  const title = isConv
+    ? ((liveConv && liveConv.title) || '')
+    : ((p.data && p.data.title) || '');
+
+  try {
+    const res = await window.bridgeApi.saveConversationContext({
+      id: instId,
+      folderPath: p.folder,
+      checkpointId,
+      conversationId,
+      title,
+      content
+    });
+    if (!res || !res.ok || !res.detail) {
+      showToast('Failed to save conversation context', 'error');
+      return;
+    }
+    p.markdown = res.detail.content;
+    p.hasSavedFile = true;
+    if (p.kind === 'checkpoint') {
+      p.data = { ...p.data, ...res.detail };
+    }
+    state.rightContextEditing = false;
+    state.rightContextDraft = '';
+    state.lastRightSidebarKey = '';
+    renderRightSidebar();
+    showToast('Conversation context saved', 'success');
+  } catch (err) {
+    showToast(`Save failed: ${(err && err.message) || err}`, 'error');
+  }
+}
+
+async function openCheckpointPreview(folderPath, checkpointId, { startEditing = false } = {}) {
   const detail = await window.bridgeApi.getCheckpointDetail(folderPath, checkpointId);
   if (!detail) {
     showToast('Checkpoint file not found', 'error');
     return;
   }
+  const inst = getSelectedInstance();
   state.rightPreview = {
     kind: 'checkpoint',
     id: detail.id,
+    instId: inst ? inst.id : '',
     folder: detail.folder || folderPath,
     data: detail,
+    hasSavedFile: true,
     markdown: detail.content || detail.summaryPreview || ''
   };
   state.rightTab = 'md';
+  state.rightContextEditing = Boolean(startEditing);
+  state.rightContextDraft = startEditing ? (state.rightPreview.markdown || '') : '';
   state.rightCollapsed = false;
   syncSidebarLayout();
   renderRightSidebar();
-  const inst = getSelectedInstance();
   if (inst && state.viewMode === 'instance') renderConversationsTab(inst);
 }
 
@@ -1342,14 +1437,15 @@ async function ensureLatestStepExpanded(instId, conv) {
   }
 }
 
-async function openConversationPreview(inst, conv, subTab = 'md') {
+async function openConversationPreview(inst, conv, subTab = 'md', { startEditing = false } = {}) {
   const isAllScope = String(conv.folder || '').toLowerCase() === 'all';
   const storageFolder = (!isAllScope && conv.folder) ? conv.folder : inst.projectDir;
   const workspaceDisplay = isAllScope ? 'All Folders' : storageFolder;
   let md = `# ${conv.title || conv.id}\n\n- **Conversation ID:** \`${conv.id}\`\n- **Workspace:** \`${workspaceDisplay}\`\n- **Updated:** ${formatTime(conv.updatedAt || conv.createdAt)}\n`;
   const cpKey = conv.latestCheckpointId || conv.id;
   const detail = await window.bridgeApi.getCheckpointDetail(storageFolder, cpKey);
-  if (detail && detail.content) {
+  const hasSavedFile = Boolean(detail && detail.content);
+  if (hasSavedFile) {
     md = detail.content;
   } else if (Array.isArray(conv.steps) && conv.steps.length) {
     md += `\n## Recent File Edits\n` + conv.steps.slice(-20).map((s) => `- **#${s.index}** \`${s.op.toUpperCase()}\` \`${s.path}\` (+${s.added || 0}/-${s.removed || 0})${s.reverted ? ' *(reverted)*' : ''}`).join('\n');
@@ -1363,11 +1459,16 @@ async function openConversationPreview(inst, conv, subTab = 'md') {
     instId: inst.id,
     folder: storageFolder,
     data: conv,
+    hasSavedFile,
     markdown: md
   };
-  state.rightTab = subTab;
+  state.rightTab = startEditing ? 'md' : subTab;
+  state.rightContextEditing = Boolean(startEditing);
+  state.rightContextDraft = startEditing
+    ? (hasSavedFile ? md : buildEditableContextTemplate(conv, storageFolder))
+    : '';
   state.rightCollapsed = false;
-  if (subTab === 'changes') {
+  if (state.rightTab === 'changes') {
     await ensureLatestStepExpanded(inst.id, conv);
   }
   syncSidebarLayout();
@@ -1377,6 +1478,8 @@ async function openConversationPreview(inst, conv, subTab = 'md') {
 }
 
 function openInstInstructionPreview(inst, item) {
+  state.rightContextEditing = false;
+  state.rightContextDraft = '';
   const scope = !item.targetFolder || item.targetFolder === 'all' ? 'All Folders' : folderLabel(item.targetFolder);
   state.rightPreview = {
     kind: 'inst-instruction',
@@ -1393,6 +1496,8 @@ function openInstInstructionPreview(inst, item) {
 }
 
 function openRulePreview(rule) {
+  state.rightContextEditing = false;
+  state.rightContextDraft = '';
   state.rightPreview = {
     kind: 'rule',
     id: rule.filePath,
@@ -1407,6 +1512,8 @@ function openRulePreview(rule) {
 }
 
 async function openSkillPreview(folderPath, skill) {
+  state.rightContextEditing = false;
+  state.rightContextDraft = '';
   const detail = await window.bridgeApi.readSkillDetail(folderPath, skill.id);
   if (!detail) {
     showToast('Could not read skill file', 'error');
@@ -1426,6 +1533,8 @@ async function openSkillPreview(folderPath, skill) {
 }
 
 function openArchivePreview(item, cp) {
+  state.rightContextEditing = false;
+  state.rightContextDraft = '';
   state.rightPreview = {
     kind: 'archive',
     id: item.archiveId,
@@ -1465,18 +1574,68 @@ function computeRightSidebarKey(p, liveConv, inst) {
     const tok = (liveConv.contextUsage && liveConv.contextUsage.tokens) || 0;
     return [
       'conv', inst ? inst.id : '', liveConv.id, state.rightTab,
+      state.rightContextEditing ? 'edit' : 'view',
       liveConv.title || '', liveConv.updatedAt || 0,
       steps.length, revertedCount, plan.length, donePlan,
       tok, pinned ? 1 : 0, (p.markdown || '').length,
       state.expandedDiffSteps.size, state.stepDiffCache.size
     ].join('|');
   }
-  return [p.kind, p.id || '', p.folder || '', state.rightTab, (p.markdown || '').length].join('|');
+  return [
+    p.kind, p.id || '', p.folder || '', state.rightTab,
+    state.rightContextEditing ? 'edit' : 'view',
+    (p.markdown || '').length
+  ].join('|');
+}
+
+function renderInlineContextEditor(body, footer, onCancel) {
+  body.classList.add('is-editing');
+  const draft = String(state.rightContextDraft || '');
+  const estTokens = Math.ceil(draft.length / 4);
+  body.innerHTML = `
+    <div class="context-editor-wrap">
+      <div class="context-editor-bar">
+        <span id="ctxEditorStats" class="mono">~${estTokens.toLocaleString()} tokens · ${draft.length.toLocaleString()} chars</span>
+        <span>Ctrl+S save · Esc cancel</span>
+      </div>
+      <textarea id="ctxEditorTextarea" class="context-editor-textarea" spellcheck="false" placeholder="Write or edit living conversation context Markdown..."></textarea>
+    </div>
+  `;
+  const ta = body.querySelector('#ctxEditorTextarea');
+  const statsEl = body.querySelector('#ctxEditorStats');
+  ta.value = draft;
+  ta.oninput = () => {
+    state.rightContextDraft = ta.value;
+    const toks = Math.ceil(ta.value.length / 4);
+    if (statsEl) statsEl.textContent = `~${toks.toLocaleString()} tokens · ${ta.value.length.toLocaleString()} chars`;
+  };
+  ta.onkeydown = (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveActiveRightContextEdit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      onCancel();
+    }
+  };
+  setTimeout(() => ta.focus(), 10);
+
+  footer.classList.remove('hidden');
+  footer.innerHTML = `
+    <button id="btnRFootCancelCtx" class="btn btn-secondary btn-sm">Cancel</button>
+    <button id="btnRFootSaveCtx" class="btn btn-primary btn-sm">Save Context</button>
+  `;
+  footer.querySelector('#btnRFootCancelCtx').onclick = () => onCancel();
+  footer.querySelector('#btnRFootSaveCtx').onclick = () => saveActiveRightContextEdit();
 }
 
 function renderRightSidebar({ skipIfUnchanged = false } = {}) {
   if (state.rightCollapsed) {
     state.lastRightSidebarKey = 'collapsed';
+    return;
+  }
+  // Never overwrite the active inline editor during live background IPC refreshes
+  if (skipIfUnchanged && state.rightContextEditing) {
     return;
   }
   const p = state.rightPreview;
@@ -1500,6 +1659,7 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
     return;
   }
   state.lastRightSidebarKey = nextKey;
+  body.classList.remove('is-editing');
 
   if (!p) {
     badges.innerHTML = '';
@@ -1635,6 +1795,13 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
         const mdPlan = plan.map((m) => `- [${m.completed ? 'x' : ' '}] ${m.id}. ${m.task}`).join('\n');
         body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(`## Active Plan Checklist\n\n${mdPlan}`)}</div>`;
       }
+    } else if (state.rightContextEditing) {
+      renderInlineContextEditor(body, footer, () => {
+        state.rightContextEditing = false;
+        state.rightContextDraft = '';
+        renderRightSidebar();
+      });
+      return;
     } else {
       body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(p.markdown)}</div>`;
       // Make file paths in Markdown clickable to jump straight to their diff in File Changes & Diffs
@@ -1665,9 +1832,20 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
 
     footer.classList.remove('hidden');
     footer.innerHTML = `
-      <button id="btnRFootId" class="btn btn-secondary btn-sm">Copy ID</button>
+      <div class="inline-row" style="gap:6px;">
+        <button id="btnRFootEditCtx" class="btn btn-secondary btn-sm">Edit Context</button>
+        <button id="btnRFootId" class="btn btn-secondary btn-sm">Copy ID</button>
+      </div>
       <button id="btnRFootPrompt" class="btn btn-primary btn-sm">Copy Resume Prompt</button>
     `;
+    footer.querySelector('#btnRFootEditCtx').onclick = () => {
+      state.rightTab = 'md';
+      state.rightContextEditing = true;
+      state.rightContextDraft = p.hasSavedFile
+        ? (p.markdown || '')
+        : buildEditableContextTemplate(liveConv, p.folder);
+      renderRightSidebar();
+    };
     footer.querySelector('#btnRFootId').onclick = async () => { await window.bridgeApi.copyText(rid); showToast(`Copied ${rid}`); };
     footer.querySelector('#btnRFootPrompt').onclick = async () => {
       await window.bridgeApi.copyText(buildResumePrompt(rid, liveConv.title));
@@ -1677,7 +1855,6 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
   }
 
   subTabs.classList.add('hidden');
-  body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(p.markdown)}</div>`;
 
   if (p.kind === 'checkpoint') {
     const cp = p.data;
@@ -1685,14 +1862,36 @@ function renderRightSidebar({ skipIfUnchanged = false } = {}) {
     badges.innerHTML = `<span class="resume-id-chip">${escapeHtml(rid)}</span><span class="folder-tag">${escapeHtml(folderLabel(cp.folder))}</span>`;
     titleEl.textContent = cp.title || 'Saved Context Checkpoint';
     metaEl.textContent = `${cp.id} · ${formatTime(cp.createdAt)}`;
+    if (state.rightContextEditing) {
+      renderInlineContextEditor(body, footer, () => {
+        state.rightContextEditing = false;
+        state.rightContextDraft = '';
+        renderRightSidebar();
+      });
+      return;
+    }
+    body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(p.markdown)}</div>`;
     footer.classList.remove('hidden');
     footer.innerHTML = `
-      <button id="btnRFootId" class="btn btn-secondary btn-sm">Copy Resume ID</button>
+      <div class="inline-row" style="gap:6px;">
+        <button id="btnRFootEditCtx" class="btn btn-secondary btn-sm">Edit Context</button>
+        <button id="btnRFootId" class="btn btn-secondary btn-sm">Copy ID</button>
+      </div>
       <button id="btnRFootPrompt" class="btn btn-primary btn-sm">Copy Resume Prompt</button>
     `;
+    footer.querySelector('#btnRFootEditCtx').onclick = () => {
+      state.rightContextEditing = true;
+      state.rightContextDraft = p.markdown || '';
+      renderRightSidebar();
+    };
     footer.querySelector('#btnRFootId').onclick = async () => { await window.bridgeApi.copyText(rid); showToast(`Copied ${rid}`); };
     footer.querySelector('#btnRFootPrompt').onclick = async () => { await window.bridgeApi.copyText(buildResumePrompt(rid, cp.title)); showToast('Copied resume prompt'); };
-  } else if (p.kind === 'inst-instruction') {
+    return;
+  }
+
+  body.innerHTML = `<div class="md-doc">${window.VizRender.renderMarkdown(p.markdown)}</div>`;
+
+  if (p.kind === 'inst-instruction') {
     const item = p.data;
     const scope = !item.targetFolder || item.targetFolder === 'all' ? 'All Folders' : folderLabel(item.targetFolder);
     badges.innerHTML = `<span class="scope-tag project">Instance Instruction</span><span class="folder-tag">${escapeHtml(scope)}</span>`;
@@ -2714,6 +2913,22 @@ async function openSettingsModal(initialTab = 'branding') {
   el('setScreenshotRes').value = s.screenshotResolution || '720p';
   el('chkEnableBrowser').checked = s.enableBrowserTool !== false;
   el('chkAllowExternalUrls').checked = Boolean(s.browserAllowExternalUrls);
+  if (el('chkDesktopNotifEnabled')) el('chkDesktopNotifEnabled').checked = s.desktopNotificationsEnabled !== false;
+  if (el('chkNotifyInternalApprovals')) el('chkNotifyInternalApprovals').checked = s.notifyInternalApprovals !== false;
+  if (el('chkDesktopNotifSound')) el('chkDesktopNotifSound').checked = s.desktopNotificationSound !== false;
+  const LEGACY_SOUND_PRESETS = { antigravity: 'marimba', soft: 'marimba', resolve: 'cadence', pulse: 'kalimba', chime: 'bowl' };
+  const normalizeSoundPreset = (raw, fallback) => {
+    const key = String(raw || '').trim().toLowerCase();
+    const mapped = LEGACY_SOUND_PRESETS[key] || key;
+    return ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'].includes(mapped) ? mapped : fallback;
+  };
+  if (el('setDesktopNotifPreset')) el('setDesktopNotifPreset').value = normalizeSoundPreset(s.desktopNotificationPreset, 'marimba');
+  if (el('setDesktopNotifDonePreset')) el('setDesktopNotifDonePreset').value = normalizeSoundPreset(s.desktopNotificationDonePreset, 'cadence');
+  if (el('setDesktopNotifVolume')) {
+    const vol = Math.min(100, Math.max(10, Number(s.desktopNotificationVolume) || 85));
+    el('setDesktopNotifVolume').value = String(vol);
+    if (el('setDesktopNotifVolumeVal')) el('setDesktopNotifVolumeVal').textContent = `${vol}%`;
+  }
   el('chkAutoResume').checked = s.autoResumeOnBoot !== false;
   el('chkNotifyRegen').checked = s.notifyLinkRegen !== false;
   if (el('chkWeeklyRotationReminder')) el('chkWeeklyRotationReminder').checked = s.weeklyRotationReminder !== false;
@@ -2727,6 +2942,8 @@ async function openSettingsModal(initialTab = 'branding') {
   switchSettingsTab(initialTab);
   el('settingsModal').classList.remove('hidden');
   refreshLanStatusUI();
+  refreshChromeExtensionUI();
+  refreshDesktopNotifierStatusUI();
 }
 
 async function refreshLanStatusUI() {
@@ -2780,6 +2997,95 @@ async function refreshLanStatusUI() {
       });
     }
   } catch (e) {}
+}
+
+let lastChromeExtInfo = null;
+
+async function refreshChromeExtensionUI(forceSync = false) {
+  const apiFn = forceSync ? window.bridgeApi.syncChromeExtension : window.bridgeApi.getChromeExtensionInfo;
+  if (typeof apiFn !== 'function') return null;
+  try {
+    const info = await apiFn();
+    if (!info) return null;
+    lastChromeExtInfo = info;
+
+    const badge = el('chromeExtStatusBadge');
+    if (badge) {
+      if (info.ok && info.synced) {
+        badge.textContent = `v${info.version || '1.0.0'} Synced`;
+        badge.className = 'status-cluster online';
+      } else {
+        badge.textContent = 'Unavailable';
+        badge.className = 'status-cluster connecting';
+      }
+    }
+
+    const pathEl = el('chromeExtPathText');
+    if (pathEl && info.targetDir) pathEl.textContent = info.targetDir;
+
+    const stepPathEl = el('chromeExtStepPath');
+    if (stepPathEl && info.targetDir) stepPathEl.textContent = info.targetDir;
+
+    const guideStatus = el('chromeExtGuideStatus');
+    if (guideStatus) {
+      if (info.ok && info.synced) {
+        const fileNote = info.fileCount ? ` · ${info.fileCount} files` : '';
+        guideStatus.innerHTML = `<strong>Status:</strong> <span style="color:var(--green)">Synced v${escapeHtml(info.version || '1.0.0')}</span><span class="muted">${escapeHtml(fileNote)}</span>`;
+      } else {
+        guideStatus.innerHTML = `<strong>Status:</strong> <span style="color:var(--red)">${escapeHtml(info.error || 'Extension files not found')}</span>`;
+      }
+    }
+
+    const browserWrap = el('chromeExtBrowserBtns');
+    if (browserWrap) {
+      const browsers = Array.isArray(info.browsers) ? info.browsers : [];
+      if (browsers.length) {
+        browserWrap.innerHTML = browsers.map((b) => `
+          <button type="button" class="btn btn-primary btn-sm btn-launch-ext-browser" data-browser-id="${escapeHtml(b.id)}">
+            Open ${escapeHtml(b.name)} Extensions (${escapeHtml(b.extensionsUrl)})
+          </button>
+        `).join('');
+        browserWrap.querySelectorAll('.btn-launch-ext-browser').forEach((btn) => {
+          btn.onclick = async () => {
+            const res = await window.bridgeApi.openBrowserExtensions(btn.dataset.browserId);
+            if (res && res.ok) {
+              showToast(`Opened ${res.browser ? res.browser.name : 'browser'} Extensions & copied folder path`);
+            } else {
+              if (info.targetDir) await window.bridgeApi.copyText(info.targetDir);
+              showToast((res && res.error) || 'Could not launch browser; folder path copied', 'error');
+            }
+          };
+        });
+      } else {
+        browserWrap.innerHTML = `<span class="muted" style="font-size:12px;">No Chromium browser auto-detected — open <code>chrome://extensions</code> or <code>edge://extensions</code> manually after copying the folder path above.</span>`;
+      }
+    }
+
+    return info;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function openChromeExtGuideModal() {
+  el('chromeExtGuideModal')?.classList.remove('hidden');
+  await refreshChromeExtensionUI(true);
+}
+
+async function refreshDesktopNotifierStatusUI() {
+  if (typeof window.bridgeApi.getNotifierStatus !== 'function') return;
+  try {
+    const st = await window.bridgeApi.getNotifierStatus();
+    const badge = el('notifierStatusBadge');
+    if (!badge || !st) return;
+    if (st.running) {
+      badge.textContent = `127.0.0.1:${st.port}`;
+      badge.className = 'status-cluster online';
+    } else {
+      badge.textContent = 'Starting…';
+      badge.className = 'status-cluster connecting';
+    }
+  } catch (_err) {}
 }
 
 // ==========================================
@@ -2853,6 +3159,10 @@ el('btnCloseRightSidebar').onclick = () => toggleRightSidebar(true);
 el('rightSubTabs').querySelectorAll('.rsub-btn').forEach((btn) => {
   btn.onclick = async () => {
     state.rightTab = btn.dataset.rtab;
+    if (state.rightTab !== 'md') {
+      state.rightContextEditing = false;
+      state.rightContextDraft = '';
+    }
     if (state.rightTab === 'changes' && state.rightPreview && state.rightPreview.kind === 'conv') {
       const inst = getSelectedInstance();
       const liveConv = inst && (inst.conversations || []).find((c) => c.id === state.rightPreview.id) || state.rightPreview.data;
@@ -3245,6 +3555,12 @@ el('btnSaveSettings').onclick = async () => {
     screenshotResolution: el('setScreenshotRes').value,
     enableBrowserTool: el('chkEnableBrowser').checked,
     browserAllowExternalUrls: el('chkAllowExternalUrls').checked,
+    desktopNotificationsEnabled: el('chkDesktopNotifEnabled') ? el('chkDesktopNotifEnabled').checked : true,
+    notifyInternalApprovals: el('chkNotifyInternalApprovals') ? el('chkNotifyInternalApprovals').checked : true,
+    desktopNotificationSound: el('chkDesktopNotifSound') ? el('chkDesktopNotifSound').checked : true,
+    desktopNotificationPreset: el('setDesktopNotifPreset') ? el('setDesktopNotifPreset').value : 'marimba',
+    desktopNotificationDonePreset: el('setDesktopNotifDonePreset') ? el('setDesktopNotifDonePreset').value : 'cadence',
+    desktopNotificationVolume: Math.min(100, Math.max(10, Number(el('setDesktopNotifVolume')?.value) || 85)),
     autoResumeOnBoot: el('chkAutoResume').checked,
     notifyLinkRegen: el('chkNotifyRegen').checked,
     weeklyRotationReminder: el('chkWeeklyRotationReminder') ? el('chkWeeklyRotationReminder').checked : true,
@@ -3367,6 +3683,79 @@ el('btnClearTailscalePath').onclick = () => { el('setTailscalePath').value = '';
 el('btnCloseTsGuide').onclick = () => el('tailscaleGuideModal').classList.add('hidden');
 el('btnOpenTsDownload').onclick = () => window.bridgeApi.openExternal('https://tailscale.com/download');
 el('btnOpenTsDns').onclick = () => window.bridgeApi.openExternal('https://login.tailscale.com/admin/dns');
+
+async function copyChromeExtPathWithToast() {
+  const info = lastChromeExtInfo || await refreshChromeExtensionUI(true);
+  if (!info || !info.targetDir) {
+    showToast('Extension folder path unavailable', 'error');
+    return;
+  }
+  await window.bridgeApi.copyText(info.targetDir);
+  showToast('Copied Chrome extension folder path');
+}
+
+async function openChromeExtFolder() {
+  const info = lastChromeExtInfo || await refreshChromeExtensionUI(true);
+  if (!info || !info.targetDir) {
+    showToast('Extension folder not ready', 'error');
+    return;
+  }
+  await window.bridgeApi.openFolder(info.targetDir);
+}
+
+if (el('btnCopyChromeExtPath')) el('btnCopyChromeExtPath').onclick = copyChromeExtPathWithToast;
+if (el('btnGuideCopyChromeExt')) el('btnGuideCopyChromeExt').onclick = copyChromeExtPathWithToast;
+if (el('btnOpenChromeExtFolder')) el('btnOpenChromeExtFolder').onclick = openChromeExtFolder;
+if (el('btnGuideOpenChromeExtFolder')) el('btnGuideOpenChromeExtFolder').onclick = openChromeExtFolder;
+if (el('btnOpenChromeExtSetup')) el('btnOpenChromeExtSetup').onclick = openChromeExtGuideModal;
+if (el('btnGuideSyncChromeExt')) {
+  el('btnGuideSyncChromeExt').onclick = async () => {
+    const info = await refreshChromeExtensionUI(true);
+    if (info && info.ok) {
+      showToast(info.updated ? `Synced v${info.version} extension files` : `Extension v${info.version} is already up to date`);
+    } else {
+      showToast((info && info.error) || 'Extension sync failed', 'error');
+    }
+  };
+}
+if (el('btnCloseChromeExtGuide')) {
+  el('btnCloseChromeExtGuide').onclick = () => el('chromeExtGuideModal')?.classList.add('hidden');
+}
+
+if (el('setDesktopNotifVolume')) {
+  el('setDesktopNotifVolume').oninput = (e) => {
+    const val = Math.min(100, Math.max(10, Number(e.target.value) || 85));
+    if (el('setDesktopNotifVolumeVal')) el('setDesktopNotifVolumeVal').textContent = `${val}%`;
+  };
+}
+
+async function triggerSettingsTestToast(kind) {
+  if (typeof window.bridgeApi.testDesktopToast !== 'function') return;
+  const volume = Math.min(100, Math.max(10, Number(el('setDesktopNotifVolume')?.value) || 85));
+  const soundEnabled = el('chkDesktopNotifSound') ? el('chkDesktopNotifSound').checked : true;
+  const soundPreset = kind === 'done'
+    ? (el('setDesktopNotifDonePreset')?.value || 'cadence')
+    : (el('setDesktopNotifPreset')?.value || 'marimba');
+  await window.bridgeApi.testDesktopToast({
+    kind,
+    platform: kind === 'done' ? 'Gemini' : 'VizBridge',
+    badge: kind === 'done' ? 'Finished' : 'Approval',
+    title: kind === 'done' ? 'Response Finished Preview' : 'Approval Needed Preview',
+    message: kind === 'done'
+      ? 'This is how your Response Finished toast and sound will look and sound.'
+      : 'This is how your Approval toast and sound will pop up for Gemini, Claude, ChatGPT, and internal VizBridge prompts.',
+    soundPreset,
+    volume,
+    soundEnabled
+  });
+}
+
+if (el('btnTestApprovalToast')) {
+  el('btnTestApprovalToast').onclick = () => triggerSettingsTestToast('approval');
+}
+if (el('btnTestDoneToast')) {
+  el('btnTestDoneToast').onclick = () => triggerSettingsTestToast('done');
+}
 
 function openRotateTailscaleConfirm() {
   openHistoryConfirmModal({
@@ -4070,7 +4459,7 @@ document.addEventListener('keydown', (e) => {
     toggleRightSidebar();
   } else if (e.key === 'Escape') {
     closeAllDropdowns();
-    ['createInstanceModal', 'renameInstanceModal', 'instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal', 'powerModal'].forEach((id) => {
+    ['createInstanceModal', 'renameInstanceModal', 'instInstructionModal', 'ruleEditorModal', 'convModal', 'deleteModal', 'historyConfirmModal', 'settingsModal', 'tailscaleGuideModal', 'chromeExtGuideModal', 'cmdLogModal', 'externalMcpsModal', 'rotationReminderModal', 'powerModal'].forEach((id) => {
       el(id)?.classList.add('hidden');
     });
   }
@@ -4152,6 +4541,17 @@ window.bridgeApi.onGlobalStatus((msg) => {
   if (!msg) bar.classList.add('hidden');
   else { bar.textContent = msg; bar.classList.remove('hidden'); }
 });
+if (typeof window.bridgeApi.onFocusInstance === 'function') {
+  window.bridgeApi.onFocusInstance(({ instanceId }) => {
+    if (!instanceId) return;
+    const found = state.instances.find((i) => i.id === instanceId);
+    if (!found) return;
+    state.viewMode = 'instance';
+    state.selectedId = found.id;
+    state.folderFilter = 'all';
+    renderAll();
+  });
+}
 
 if (window.matchMedia) {
   window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {

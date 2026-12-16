@@ -3,14 +3,24 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, Tray, nativeImage, nativeTheme, screen, powerMonitor } = require('electron');
 const { InstanceManager } = require('./instance-manager');
 const { createLanControlServer } = require('./lan-server');
 const { executeSystemPowerAction } = require('./power-control');
+const {
+  syncChromeExtension,
+  getChromeExtensionInfo,
+  openBrowserExtensionsPage
+} = require('./chrome-extension-manager');
+const { createDesktopNotifier } = require('./desktop-notifier');
+
+// Ensure desktop toast Web Audio notifications play immediately without gesture blocking
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let mainWindow = null;
 let instanceManager = null;
 let lanServer = null;
+let desktopNotifier = null;
 let tray = null;
 let isQuitting = false;
 
@@ -387,6 +397,11 @@ function registerIpcHandlers() {
     return instanceManager.getCheckpointDetail(folderPath, checkpointId);
   });
 
+  ipcMain.handle('bridge:save-conversation-context', (_event, payload) => {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    return instanceManager.saveConversationContext(p.id, p);
+  });
+
   ipcMain.handle('bridge:delete-checkpoint', (_event, { id, folderPath, checkpointId }) => {
     return instanceManager.deleteCheckpoint(id, folderPath, checkpointId);
   });
@@ -444,6 +459,9 @@ function registerIpcHandlers() {
     const updated = instanceManager.updateSettings(patch, { applyModeToExisting: Boolean(applyModeToExisting) });
     syncTrayState();
     syncBrandingState();
+    if (desktopNotifier) {
+      desktopNotifier.syncTheme();
+    }
     if (lanServer) {
       await lanServer.syncFromSettings();
     }
@@ -494,6 +512,53 @@ function registerIpcHandlers() {
   ipcMain.handle('bridge:get-external-mcp-oauth-statuses', (_event, urls) => {
     return instanceManager.getExternalMcpOAuthStatuses(urls);
   });
+
+  ipcMain.handle('bridge:get-chrome-extension-info', () => {
+    return getChromeExtensionInfo({
+      bridgeHomeDir: instanceManager ? instanceManager.bridgeHomeDir : undefined,
+      autoSync: true
+    });
+  });
+
+  ipcMain.handle('bridge:sync-chrome-extension', () => {
+    return getChromeExtensionInfo({
+      bridgeHomeDir: instanceManager ? instanceManager.bridgeHomeDir : undefined,
+      autoSync: true
+    });
+  });
+
+  ipcMain.handle('bridge:open-browser-extensions', (_event, browserId) => {
+    const info = getChromeExtensionInfo({
+      bridgeHomeDir: instanceManager ? instanceManager.bridgeHomeDir : undefined,
+      autoSync: true
+    });
+    if (info && info.targetDir) {
+      clipboard.writeText(info.targetDir);
+    }
+    const launched = openBrowserExtensionsPage(browserId || undefined, { browsers: info.browsers });
+    return { ...launched, targetDir: info.targetDir, info };
+  });
+
+  ipcMain.handle('bridge:get-notifier-status', () => {
+    return desktopNotifier ? desktopNotifier.getStatus() : { running: false, port: 3789, enabled: true };
+  });
+
+  ipcMain.handle('bridge:test-desktop-toast', (_event, opts = {}) => {
+    if (!desktopNotifier) return { ok: false, error: 'Desktop notifier is not initialized' };
+    return desktopNotifier.notify({
+      kind: opts.kind || 'approval',
+      platform: opts.platform || 'VizBridge',
+      badge: opts.badge || 'Test Alert',
+      title: opts.title || 'Desktop Toast & Sound Ready',
+      message: opts.message || 'VizBridge will pop right here whenever Gemini, Claude, ChatGPT, or an internal safety prompt needs approval.',
+      ctaText: 'Click to focus VizBridge',
+      soundPreset: opts.soundPreset,
+      volume: opts.volume,
+      soundEnabled: opts.soundEnabled !== false,
+      force: true,
+      onClick: () => showMainWindow()
+    });
+  });
 }
 
 app.whenReady().then(async () => {
@@ -501,6 +566,15 @@ app.whenReady().then(async () => {
   lanServer = createLanControlServer({
     instanceManager,
     sessionsFilePath: path.join(instanceManager.bridgeHomeDir, 'lan-sessions.json')
+  });
+  desktopNotifier = createDesktopNotifier({
+    electron: { BrowserWindow, ipcMain, screen, nativeTheme },
+    getSettings: () => (instanceManager ? instanceManager.getSettings() : {}),
+    getBrandIcon: () => (instanceManager ? instanceManager.getEffectiveBrandIcon() : ''),
+    onInternalApprovalClick: ({ instanceId, approvalId }) => {
+      showMainWindow();
+      sendToRenderer('bridge:focus-instance', { instanceId, approvalId });
+    }
   });
 
   instanceManager.on('instance-updated', (data) => sendToRenderer('bridge:instance-updated', data));
@@ -510,10 +584,38 @@ app.whenReady().then(async () => {
   instanceManager.on('archive-updated', (items) => sendToRenderer('bridge:archive-updated', items));
   instanceManager.on('link-regenerated', (info) => sendToRenderer('bridge:link-regenerated', info));
   instanceManager.on('global-status', (msg) => sendToRenderer('bridge:global-status', msg));
+  instanceManager.on('approval-requested', ({ instanceId, instanceName, approval }) => {
+    if (!desktopNotifier || !instanceManager) return;
+    const s = instanceManager.getSettings();
+    if (s.desktopNotificationsEnabled === false || s.notifyInternalApprovals === false) return;
+    const action = (approval && approval.action) || 'Approval Needed';
+    const detail = (approval && approval.detail) || (approval && approval.reason) || '';
+    desktopNotifier.notify({
+      kind: 'internal-approval',
+      platform: 'VizBridge',
+      badge: 'Approval',
+      title: `${instanceName}: ${action}`,
+      message: detail || 'An AI tool action requires your approval in VizBridge.',
+      ctaText: 'Click to open VizBridge & review',
+      instanceId,
+      approvalId: approval && approval.id
+    });
+  });
+  instanceManager.on('approval-resolved', ({ instanceId, approvalId }) => {
+    if (desktopNotifier && instanceId && approvalId) {
+      desktopNotifier.dismissApproval(instanceId, approvalId);
+    }
+  });
 
   registerIpcHandlers();
   createWindow();
   syncTrayState();
+  try {
+    syncChromeExtension({ bridgeHomeDir: instanceManager.bridgeHomeDir });
+  } catch (_err) {
+    // Non-fatal if extension sync cannot write on startup
+  }
+  desktopNotifier.start().catch(() => {});
   lanServer.syncFromSettings().catch(() => {});
 
   // Auto-resume saved instances after window is ready
@@ -544,6 +646,9 @@ app.on('before-quit', async (event) => {
   event.preventDefault();
   isQuitting = true;
   destroyTray();
+  if (desktopNotifier) {
+    await desktopNotifier.destroy();
+  }
   if (lanServer) {
     await lanServer.destroy();
   }
