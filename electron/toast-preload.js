@@ -20,5 +20,6 @@ contextBridge.exposeInMainWorld('toastApi', {
   },
   clickToast: (id) => ipcRenderer.send('toast:clicked', id),
   dismissToast: (id, reason) => ipcRenderer.send('toast:closed', { id, reason }),
-  reportHeight: (height) => ipcRenderer.send('toast:resize', height)
+  reportHeight: (height) => ipcRenderer.send('toast:resize', height),
+  reportRendered: (id, soundStatus) => ipcRenderer.send('toast:rendered', { id, soundStatus })
 });

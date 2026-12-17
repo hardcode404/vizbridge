@@ -102,7 +102,7 @@
   // Tracks currently visible prompt containers -> last notified signature so reused DOM nodes still re-trigger
   const activePromptSignatures = new Map();
   let hasActivePrompt = false;
-  let lastApprovalSentAt = 0;
+
   let lastScanAt = 0;
   let lastContentMutationAt = 0;
   let microtaskScheduled = false;
@@ -110,11 +110,25 @@
   let disposed = false;
 
   // Working (streaming / task-mode / busy) state mirrored straight to the unthrottled background service worker
-  let lastReportedWorking = false;
-  let lastWorkingHeartbeatAt = 0;
-  let turnWorkStartedAt = 0;
+
   let lastSeenRouteKey = `${location.pathname || ''}`;
-  let routeSwitchedAt = Date.now();
+  const watcherId = crypto.randomUUID();
+  const watcherStartedAt = Date.now();
+  let sequence = 0;
+  let turnId = null;
+  let sawStreaming = false;
+  let phase = 'idle';
+  let stoppedAt = 0;
+  let lastSnapshot = null;
+  let lastAckKey = '';
+  let sending = false;
+  let lastSentAt = 0;
+  let lastSendError = '';
+  let pageHidden = false;
+  let freezeLockStatus = 'not-acquired';
+  let lastFullScanAt = 0;
+  let cachedButtons = [];
+  let structureDirty = true;
 
   function isNewChatLandingPath(pathname, platform) {
     const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
@@ -150,24 +164,15 @@
     // streaming the first reply should NOT reset the in-progress turn.
     const movedFromLandingToChat =
       isNewChatLandingPath(prevKey, platform) && !isNewChatLandingPath(currentKey, platform);
-    if (movedFromLandingToChat && lastReportedWorking) {
-      return false;
-    }
-
-    // Opening a new conversation or switching between conversations: reset turn state & cancel pending Finished timers
-    routeSwitchedAt = now;
-    lastReportedWorking = false;
-    lastWorkingHeartbeatAt = 0;
-    turnWorkStartedAt = 0;
+    if (movedFromLandingToChat && turnId) return false;
+    turnId = null;
+    sawStreaming = false;
+    phase = 'idle';
+    stoppedAt = 0;
     activePromptSignatures.clear();
     hasActivePrompt = false;
-    safeSendMessage({
-      type: 'ROUTE_CHANGED',
-      platform,
-      url: location.href,
-      isNewChatLanding: isNewChatLandingPath(currentKey, platform),
-      timestamp: now
-    });
+    lastContentMutationAt = 0;
+    structureDirty = true;
     return true;
   }
 
@@ -563,13 +568,18 @@
 
   function inspectPageState() {
     const platform = detectPlatform();
-    const buttons = document.body ? collectButtons(document.body) : [];
+    if (structureDirty || Date.now() - lastFullScanAt > 15000) {
+      cachedButtons = document.body ? collectButtons(document.body) : [];
+      structureDirty = false;
+      lastFullScanAt = Date.now();
+    }
+    const buttons = cachedButtons.filter(btn => btn.isConnected);
     const approvals = findActiveApprovalPrompts(buttons);
     const streaming = detectStreamingButton(buttons, platform) || detectStrongStreamingDom();
     // Generic spinners/progressbars only KEEP an active turn alive (e.g. Task Mode pauses),
     // never START a turn on their own (so opening/switching conversations never triggers Finished).
     const busy = !streaming ? detectBusyWorkInProgress() : false;
-    const working = streaming || (lastReportedWorking && busy);
+    const working = streaming || (Boolean(turnId) && busy);
     const now = Date.now();
     const quietMs = lastContentMutationAt > 0 ? Math.max(0, now - lastContentMutationAt) : 99999;
     const isEmptyLanding = isNewChatLandingPath(location.pathname, platform) && !hasAnyAssistantResponseNode();
@@ -588,150 +598,89 @@
     };
   }
 
-  function safeSendMessage(payload) {
-    if (disposed) return;
+  function snapshotKey(s) {
+    return JSON.stringify([s.route, s.turnId, s.phase, s.stoppedAt, s.approvals.map(a => a.id), s.freezeLock, s.tabFocused]);
+  }
+
+  function publishSnapshot(snapshot) {
+    if (disposed || sending) return;
+    const key = snapshotKey(snapshot);
+    if (key === lastAckKey && Date.now() - lastSentAt < 10000) return;
+    sending = true;
+    lastSentAt = Date.now();
     try {
-      if (!chrome || !chrome.runtime || !chrome.runtime.id) return;
-      chrome.runtime.sendMessage(payload, () => {
-        void chrome.runtime.lastError;
+      chrome.runtime.sendMessage({ type: 'WATCH_STATE', snapshot }, res => {
+        sending = false;
+        const error = chrome.runtime.lastError;
+        if (!error && res && res.ok) {
+          lastAckKey = key;
+          lastSendError = '';
+        } else {
+          lastSendError = error ? 'message-failed' : 'not-acknowledged';
+        }
+        if (lastSnapshot && snapshotKey(lastSnapshot) !== key) publishSnapshot(lastSnapshot);
       });
     } catch (_err) {
-      // Extension context invalidated after reload; ignore cleanly
+      sending = false;
+      lastSendError = 'context-unavailable';
     }
   }
 
-  function scanDom() {
-    scanTimer = null;
-    if (disposed || !document.body) return;
-    const platformNow = detectPlatform();
-    const tsNow = Date.now();
-    handleRouteTransitionIfNeeded(platformNow, tsNow);
-
+  function scanDom(publish = true) {
+    if (disposed || !document.body || pageHidden) return null;
+    handleRouteTransitionIfNeeded(detectPlatform(), Date.now());
+    if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
     const state = inspectPageState();
     const now = state.timestamp;
     lastScanAt = now;
-
-    // 1. Approval detection (always takes priority over completion)
-    if (state.hasActiveApproval) {
-      hasActivePrompt = true;
-
-      const currentKeys = new Set();
-      let newMatchToNotify = null;
-
-      for (const match of state.approvals) {
-        const key = match.container || match.btn;
-        const snippet = extractSnippet(match.container);
-        const signature = `${match.matchedLabel}::${snippet}`;
-        currentKeys.add(key);
-
-        if (activePromptSignatures.get(key) !== signature) {
-          activePromptSignatures.set(key, signature);
-          newMatchToNotify = { ...match, snippet };
-        }
+    const current = new Set(state.approvals.map(match => match.container || match.btn));
+    const usedIds = new Set();
+    const previousEntries = [...activePromptSignatures.entries()];
+    const approvals = [];
+    for (const match of state.approvals) {
+      const key = match.container || match.btn;
+      const snippet = extractSnippet(match.container);
+      const signature = match.matchedLabel + '::' + snippet;
+      let entry = activePromptSignatures.get(key);
+      if (!entry || entry.signature !== signature) {
+        const replacement = previousEntries.find(([oldKey, old]) => !current.has(oldKey) && !usedIds.has(old.id) && old.signature === signature);
+        entry = replacement ? replacement[1] : { id: crypto.randomUUID(), signature, snippet, label: match.matchedLabel };
+        activePromptSignatures.set(key, entry);
       }
-
-      for (const key of Array.from(activePromptSignatures.keys())) {
-        if (!currentKeys.has(key)) {
-          activePromptSignatures.delete(key);
-        }
-      }
-
-      if (newMatchToNotify && now - lastApprovalSentAt >= 700) {
-        lastApprovalSentAt = now;
-        safeSendMessage({
-          type: 'APPROVAL_DETECTED',
-          platform: state.platform,
-          title: state.title,
-          snippet: newMatchToNotify.snippet,
-          matchedLabel: newMatchToNotify.matchedLabel,
-          tabFocused: state.tabFocused,
-          url: location.href,
-          timestamp: now
-        });
-      }
-    } else {
-      if (activePromptSignatures.size > 0) {
-        activePromptSignatures.clear();
-      }
-      if (hasActivePrompt) {
-        hasActivePrompt = false;
-        safeSendMessage({ type: 'APPROVAL_CLEARED' });
-      }
+      usedIds.add(entry.id);
+      approvals.push(entry);
     }
+    for (const key of activePromptSignatures.keys()) if (!current.has(key)) activePromptSignatures.delete(key);
+    hasActivePrompt = approvals.length > 0;
 
-    // 2. Working (streaming / task-mode / busy) -> Finished state mirroring
-    // While an approval prompt is active, report paused-for-approval so background never schedules RESPONSE_DONE.
-    if (state.hasActiveApproval) {
-      if (lastReportedWorking) {
-        lastReportedWorking = false;
-        safeSendMessage({
-          type: 'STREAM_STATE',
-          streaming: false,
-          working: false,
-          hasActiveApproval: true,
-          streamStartedAt: turnWorkStartedAt,
-          quietMs: state.quietMs,
-          platform: state.platform,
-          title: state.title,
-          tabFocused: state.tabFocused,
-          url: location.href,
-          timestamp: now
-        });
-      }
-      return;
+    if (state.streaming) {
+      if (!turnId || phase === 'finished') { turnId = crypto.randomUUID(); sawStreaming = false; }
+      sawStreaming = true;
     }
-
-    if (state.working) {
-      // Do not start tracking a turn from transient loading states on a brand-new empty conversation screen
-      if (!lastReportedWorking && state.isEmptyLanding) {
-        return;
-      }
-      // Require an actual streaming signal (Stop button / data-is-streaming) to begin a turn
-      if (!lastReportedWorking && !state.streaming) {
-        return;
-      }
-      if (!turnWorkStartedAt) {
-        turnWorkStartedAt = now;
-      }
-      if (!lastReportedWorking || now - lastWorkingHeartbeatAt >= 10000) {
-        lastReportedWorking = true;
-        lastWorkingHeartbeatAt = now;
-        safeSendMessage({
-          type: 'STREAM_STATE',
-          streaming: state.streaming,
-          busy: state.busy,
-          working: true,
-          hasActiveApproval: false,
-          streamStartedAt: turnWorkStartedAt,
-          quietMs: state.quietMs,
-          platform: state.platform,
-          title: state.title,
-          tabFocused: state.tabFocused,
-          url: location.href,
-          timestamp: now
-        });
-      }
-    } else if (lastReportedWorking) {
-      lastReportedWorking = false;
-      const startedAt = turnWorkStartedAt || (now - 1000);
-      turnWorkStartedAt = 0;
-      safeSendMessage({
-        type: 'STREAM_STATE',
-        streaming: false,
-        busy: false,
-        working: false,
-        isEmptyLanding: state.isEmptyLanding,
-        hasActiveApproval: false,
-        streamStartedAt: startedAt,
-        streamStoppedAt: now,
-        quietMs: state.quietMs,
-        platform: state.platform,
-        title: state.title,
-        tabFocused: state.tabFocused,
-        url: location.href,
-        timestamp: now
-      });
+    if (hasActivePrompt) {
+      if (!turnId || phase === 'finished') { turnId = crypto.randomUUID(); sawStreaming = state.streaming; }
+      phase = 'approval';
+      stoppedAt = 0;
+    } else if (state.streaming || (turnId && phase !== 'finished' && state.busy)) {
+      phase = 'working';
+      stoppedAt = 0;
+    } else if (turnId && sawStreaming && phase !== 'finished') {
+      if (phase !== 'settling') stoppedAt = now;
+      phase = 'settling';
+    } else if (phase !== 'finished') {
+      phase = 'idle';
+      turnId = null;
+      stoppedAt = 0;
+      sawStreaming = false;
     }
+    lastSnapshot = {
+      watcherId, watcherStartedAt, seq: ++sequence, route: location.pathname,
+      turnId, phase, stoppedAt, sawStreaming, approvals,
+      platform: state.platform, title: state.title, tabFocused: state.tabFocused,
+      timestamp: now, quietMs: state.quietMs, freezeLock: freezeLockStatus, lastSendError
+    };
+    if (publish) publishSnapshot(lastSnapshot);
+    return lastSnapshot;
   }
 
   function isContentMutationTarget(node) {
@@ -749,6 +698,10 @@
     const now = Date.now();
 
     if (Array.isArray(mutations)) {
+      const structureChanged = mutations.some(m => (m.type === 'childList' &&
+        [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === Node.ELEMENT_NODE)) ||
+        (m.type === 'attributes' && ['role','type'].includes(m.attributeName)));
+      if (structureChanged) structureDirty = true;
       for (const m of mutations) {
         if (m.type === 'characterData' || (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0))) {
           if (isContentMutationTarget(m.target)) {
@@ -757,6 +710,9 @@
           }
         }
       }
+      // Streaming text alone updates the quiet clock; periodic scans reconcile controls.
+      if (!structureChanged && !mutations.some(m => m.type === 'attributes' ||
+          ((m.target.nodeType === Node.ELEMENT_NODE ? m.target : m.target.parentElement)?.closest(BUTTON_SELECTOR)))) return;
     }
 
     // In background/minimized tabs Chrome aggressively throttles setTimeout (1s–60s),
@@ -772,7 +728,7 @@
       return;
     }
     if (scanTimer) return;
-    scanTimer = setTimeout(scanDom, 140);
+    scanTimer = setTimeout(() => { scanTimer = null; scanDom(); }, 140);
   }
 
   function flushBackgroundPageFrames() {
@@ -784,47 +740,18 @@
 
   const onRuntimeMessage = (msg, _sender, sendResponse) => {
     if (disposed || !msg || typeof msg !== 'object') return false;
-    if (msg.type === 'PING_SCAN') {
-      // Flush queued Angular/React rAF frames in hidden/minimized tabs, then scan immediately + after microtask
+    if (msg.type === 'PING_SCAN' || msg.type === 'VERIFY_RESPONSE_DONE') {
       flushBackgroundPageFrames();
-      scanDom();
-      Promise.resolve().then(() => {
-        if (!disposed) scanDom();
-      });
-      const state = inspectPageState();
-      sendResponse({
-        ok: true,
-        platform: state.platform,
-        title: state.title,
-        tabFocused: state.tabFocused,
-        hasActiveApproval: state.hasActiveApproval,
-        streaming: state.streaming,
-        busy: state.busy,
-        working: state.working,
-        quietMs: state.quietMs
-      });
+      const snapshot = scanDom(false);
+      sendResponse({ ok: Boolean(snapshot), snapshot });
       return false;
     }
-    if (msg.type === 'VERIFY_RESPONSE_DONE') {
-      flushBackgroundPageFrames();
-      const state = inspectPageState();
-      // If an approval just appeared right as doneTimer expired, trigger APPROVAL_DETECTED too
-      if (state.hasActiveApproval) {
-        scanDom();
+    if (msg.type === 'TURN_FINISHED') {
+      if (turnId === msg.turnId && phase === 'settling') {
+        phase = 'finished';
+        sawStreaming = false;
       }
-      sendResponse({
-        ok: true,
-        platform: state.platform,
-        title: state.title,
-        tabFocused: state.tabFocused,
-        hasActiveApproval: state.hasActiveApproval,
-        streaming: state.streaming,
-        busy: state.busy,
-        working: state.working,
-        isEmptyLanding: state.isEmptyLanding,
-        recentRouteSwitch: Date.now() - routeSwitchedAt < 2500,
-        quietMs: state.quietMs
-      });
+      sendResponse({ ok: true });
       return false;
     }
     return false;
@@ -841,6 +768,8 @@
     subtree: true,
     attributes: true,
     attributeFilter: [
+      'role',
+      'type',
       'aria-hidden',
       'aria-disabled',
       'aria-label',
@@ -858,29 +787,63 @@
     ]
   });
 
-  const onFocus = () => {
-    scheduleScan();
-    if (!hasActivePrompt) {
-      safeSendMessage({ type: 'TAB_FOCUSED' });
-    }
-  };
+  const onFocus = () => { scheduleScan(); };
 
   document.addEventListener('animationend', scheduleScan, true);
   document.addEventListener('transitionend', scheduleScan, true);
   window.addEventListener('focus', onFocus);
   document.addEventListener('visibilitychange', scheduleScan);
 
-  const sweepInterval = setInterval(scanDom, 2000);
+  const sweepInterval = setInterval(() => scanDom(), 5000);
+
+  // Lightweight per-tab Web Lock: opts open AI chat tabs out of Chromium's 5-minute Page Freezing
+  // without extra permissions, background ports, or audio hacks (released on pagehide/cleanup).
+  let releaseFreezeLock = null;
+  let lockController = null;
+  function acquireAntiFreezeWebLock() {
+    if (disposed || pageHidden || releaseFreezeLock || lockController) return;
+    if (!navigator.locks || typeof navigator.locks.request !== 'function') { freezeLockStatus = 'unsupported'; return; }
+    const controller = new AbortController();
+    lockController = controller;
+    freezeLockStatus = 'pending';
+    try { navigator.locks.request('vb-chat-notifier-keepalive-' + watcherId,
+      { mode: 'exclusive', signal: controller.signal }, () => new Promise(resolve => {
+        if (disposed || pageHidden || lockController !== controller) { resolve(); return; }
+        releaseFreezeLock = resolve;
+        freezeLockStatus = 'acquired';
+      })).catch(() => {
+        if (lockController === controller) freezeLockStatus = 'unavailable';
+      }).finally(() => {
+        if (lockController === controller) { lockController = null; releaseFreezeLock = null; }
+      }); } catch (_err) { lockController = null; freezeLockStatus = 'unavailable'; }
+  }
+  function releaseAntiFreezeWebLock() {
+    const controller = lockController;
+    lockController = null;
+    if (controller) controller.abort();
+    if (releaseFreezeLock) releaseFreezeLock();
+    releaseFreezeLock = null;
+    freezeLockStatus = 'released';
+  }
+  const onPageHide = () => { pageHidden = true; releaseAntiFreezeWebLock(); };
+  const onPageShow = () => { pageHidden = false; acquireAntiFreezeWebLock(); scheduleScan(); };
+
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
+  acquireAntiFreezeWebLock();
 
   window.__vizbridgeNotifierCleanup = () => {
     disposed = true;
     observer.disconnect();
     clearInterval(sweepInterval);
     if (scanTimer) clearTimeout(scanTimer);
+    releaseAntiFreezeWebLock();
     document.removeEventListener('animationend', scheduleScan, true);
     document.removeEventListener('transitionend', scheduleScan, true);
     window.removeEventListener('focus', onFocus);
     document.removeEventListener('visibilitychange', scheduleScan);
+    window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onPageShow);
     if (chrome && chrome.runtime && chrome.runtime.onMessage) {
       try {
         chrome.runtime.onMessage.removeListener(onRuntimeMessage);

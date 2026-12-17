@@ -2,12 +2,8 @@
 'use strict';
 
 const VIZBRIDGE_NOTIFIER_URL = 'http://127.0.0.1:3789';
-const WORKER_PROTOCOL_VERSION = 14;
-const DONE_SETTLE_MS = 3200;
-const DONE_MIN_QUIET_MS = 2400;
-const DONE_MIN_ACTIVE_MS = 800;
-const DONE_MAX_DEFERS = 6;
-const APPROVAL_SUPPRESS_DONE_MS = 4500;
+const WORKER_PROTOCOL_VERSION = 15;
+importScripts('notifier-state.js');
 const ACTIVE_POLL_INTERVAL_MS = 2000;
 const KEEPALIVE_ALARM_NAME = 'vb-poll-chat-tabs';
 const SESSION_TOASTS_KEY = 'vbActiveToasts';
@@ -50,62 +46,129 @@ const memoryNotifTargets = new Map();
 // Map<tabId, { id, kind, target }>
 const activeTabToasts = new Map();
 const activeToastListeners = new Set();
-const lastAlertByTabKind = new Map();
 const lastWindowNormalState = new Map();
-// Map<tabId, { working, startedAt, stoppedAt, waitingApproval, lastApprovalAt, doneTimer, platform, title, tabFocused, sender }>
-const tabStreamStates = new Map();
+const watchQueues = new Map();
+const watchStates = new Map();
+const scanInFlight = new Set();
+const scanFailures = new Map();
+const injectionInFlight = new Set();
+const WATCH_KEY = 'vbWatch:';
+const DIAG_KEY = 'vbNotifierDiagnostics';
+let diagTail = Promise.resolve();
+let toastTail = Promise.resolve();
+function diagnostic(type, tabId, detail = '') {
+  const item = { at: Date.now(), type, tabId: tabId || null, detail: String(detail).slice(0, 100) };
+  diagTail = diagTail.catch(() => {}).then(async () => {
+    const stored = await chrome.storage.local.get(DIAG_KEY);
+    const entries = Array.isArray(stored[DIAG_KEY]) ? stored[DIAG_KEY] : [];
+    await chrome.storage.local.set({ [DIAG_KEY]: [...entries.slice(-99), item] });
+  });
+  return diagTail.catch(() => {});
+}
+function enqueueTab(tabId, task) {
+  const next = (watchQueues.get(tabId) || Promise.resolve()).catch(() => {}).then(task);
+  watchQueues.set(tabId, next);
+  next.finally(() => { if (watchQueues.get(tabId) === next) watchQueues.delete(tabId); }).catch(() => {});
+  return next;
+}
+async function readWatch(tabId) {
+  if (watchStates.has(tabId)) return watchStates.get(tabId);
+  const key = WATCH_KEY + tabId;
+  const data = await chrome.storage.session.get(key);
+  const state = data[key] || null;
+  watchStates.set(tabId, state);
+  return state;
+}
+async function writeWatch(tabId, state) {
+  await chrome.storage.session.set({ [WATCH_KEY + tabId]: state });
+  watchStates.set(tabId, state);
+}
+async function processSnapshot(tab, snapshot) {
+  if (!tab || !tab.id || !snapshot) return { ok: false };
+  return enqueueTab(tab.id, async () => {
+    const tabId = tab.id;
+    await restoreActiveToastListeners();
+    const previous = await readWatch(tabId);
+    const state = VBNotifierState.reconcile(previous, snapshot);
+    if (!state) return { ok: true, stale: true };
+    await writeWatch(tabId, state);
+    if (!previous || previous.phase !== state.phase || previous.turnId !== state.turnId) {
+      diagnostic('state', tabId, state.phase);
+    }
+    if (snapshot.lastSendError && (!previous || previous.lastSendError !== snapshot.lastSendError)) {
+      diagnostic('watcher-message-error', tabId, snapshot.lastSendError);
+    }
+    const scopeChanged = previous && (previous.watcherId !== state.watcherId ||
+      (previous.route !== state.route && !(state.turnId && previous.turnId === state.turnId)));
+    if (scopeChanged) await dismissVizBridgeToastForTab(tabId);
+    else {
+      await dismissVizBridgeToastForTab(tabId, entry =>
+        (entry.kind === 'approval' && !state.activeIds.includes(entry.eventId)) ||
+        (entry.kind === 'done' && (state.phase === 'working' || state.phase === 'approval' || (previous && !previous.tabFocused && state.tabFocused))));
+    }
+    const settings = await getSettings();
+    await setPendingBadge(tabId, settings.enabled && state.activeIds.length > 0);
+    const verified = state.events['done-' + state.turnId];
+    if (verified && state.phase === 'settling') {
+      chrome.tabs.sendMessage(tabId, { type: 'TURN_FINISHED', turnId: state.turnId }).catch(() => {});
+    }
+    for (const event of Object.values(state.events)) {
+      if (event.status !== 'pending' || event.nextAt > Date.now()) continue;
+      if (Date.now() - state.timestamp > 10000) break;
+      // Preserve the event before making an external request; event IDs are idempotency keys.
+      diagnostic(event.attempts ? 'retry' : 'detected', tabId, event.kind);
+      const platform = state.platform || 'AI Chat';
+      const title = cleanChatTitle(state.title, platform);
+      let result;
+      try {
+        result = await triggerAlert({
+          eventId: event.id, kind: event.kind, platform,
+          title: platform + (event.kind === 'done' ? ' Finished' : ' Approval Needed'),
+          message: event.kind === 'done' ? title + ' finished generating its response.' :
+            (event.snippet ? title + ': ' + event.snippet : title + ' is waiting for your approval.'),
+          sender: { tab }, tabFocused: state.tabFocused
+        });
+      } catch (_err) { result = { ok: false, error: 'delivery-exception' }; }
+      state.events[event.id] = VBNotifierState.completeAttempt(event, result);
+      await writeWatch(tabId, state);
+      const outcome = state.events[event.id];
+      diagnostic(outcome.status, tabId, event.kind + ': ' + outcome.outcome);
+    }
+    return { ok: true };
+  });
+}
+async function getDiagnostics() {
+  const session = await chrome.storage.session.get(null);
+  const stored = await chrome.storage.local.get(DIAG_KEY);
+  const tabs = Object.entries(session).filter(([k,v]) => k.startsWith(WATCH_KEY) && v).map(([k,v]) => ({
+    tabId: Number(k.slice(WATCH_KEY.length)), platform: v.platform, phase: v.phase,
+    lastScan: v.timestamp, freezeLock: v.freezeLock, error: v.lastSendError,
+    pending: Object.values(v.events || {}).filter(e => e.status === 'pending').length,
+    failed: Object.values(v.events || {}).filter(e => e.status === 'failed').length
+  }));
+  return { tabs, events: (stored[DIAG_KEY] || []).slice(-25).reverse() };
+}
 let activePollTimer = null;
 let pollInFlight = false;
 
-async function persistActiveTabToasts() {
-  try {
-    if (!chrome.storage || !chrome.storage.session) return;
-    const serialized = {};
-    for (const [tabId, entry] of activeTabToasts.entries()) {
-      if (entry && entry.id) {
-        serialized[String(tabId)] = entry;
-      }
-    }
-    await chrome.storage.session.set({ [SESSION_TOASTS_KEY]: serialized });
-  } catch (_err) {}
+function persistActiveTabToasts() {
+  const serialized = Object.fromEntries(activeTabToasts);
+  toastTail = toastTail.catch(() => {}).then(() => chrome.storage.session.set({ [SESSION_TOASTS_KEY]: serialized }));
+  return toastTail.catch(() => {});
 }
-
-async function restoreActiveToastListeners() {
-  try {
-    if (!chrome.storage || !chrome.storage.session) return;
+let toastRestore = null;
+function restoreActiveToastListeners() {
+  if (toastRestore) return toastRestore;
+  toastRestore = (async () => {
     const stored = await chrome.storage.session.get(SESSION_TOASTS_KEY);
-    const mapObj = stored && stored[SESSION_TOASTS_KEY];
-    if (!mapObj || typeof mapObj !== 'object') return;
-
-    let changed = false;
-    for (const [rawTabId, entry] of Object.entries(mapObj)) {
-      const tabId = Number(rawTabId);
-      if (!Number.isFinite(tabId) || !entry || !entry.id) {
-        changed = true;
-        continue;
-      }
-      let liveTab = null;
-      try {
-        liveTab = await chrome.tabs.get(tabId);
-      } catch (_err) {
-        liveTab = null;
-      }
-      if (!liveTab) {
-        changed = true;
-        continue;
-      }
-      const target = { tabId, windowId: liveTab.windowId || (entry.target && entry.target.windowId) || null };
-      if (!activeTabToasts.has(tabId)) {
-        activeTabToasts.set(tabId, { id: entry.id, kind: entry.kind || 'approval', target });
-      }
-      if (!activeToastListeners.has(entry.id)) {
-        listenForVizBridgeToastClick(entry.id, target);
-      }
+    for (const entry of Object.values(stored[SESSION_TOASTS_KEY] || {})) {
+      if (!entry || !entry.id || !entry.target || !entry.target.tabId) continue;
+      try { await chrome.tabs.get(entry.target.tabId); } catch (_err) { continue; }
+      if (!activeTabToasts.has(entry.id)) activeTabToasts.set(entry.id, entry);
+      if (entry.via !== 'chrome') listenForVizBridgeToastClick(entry.id, entry.target);
     }
-    if (changed) {
-      await persistActiveTabToasts();
-    }
-  } catch (_err) {}
+  })().catch(() => {});
+  return toastRestore;
 }
 
 function stopActiveTabPolling() {
@@ -144,16 +207,40 @@ function protectChatTabFromDiscard(tab) {
 }
 
 function injectWatchersIntoTab(tabId) {
-  if (!tabId || !chrome.scripting || !chrome.scripting.executeScript) return;
-  chrome.scripting.executeScript({
-    target: { tabId },
-    world: 'MAIN',
-    files: ['keep-alive-raf.js']
-  }).catch(() => {});
-  chrome.scripting.executeScript({
-    target: { tabId },
-    files: ['content.js']
-  }).catch(() => {});
+  if (!tabId || injectionInFlight.has(tabId) || !chrome.scripting) return;
+  injectionInFlight.add(tabId);
+  diagnostic('reinject-watcher', tabId);
+  chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['keep-alive-raf.js'] })
+    .catch(() => {})
+    .then(() => chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] }))
+    .catch(() => diagnostic('reinjection-failed', tabId))
+    .finally(() => injectionInFlight.delete(tabId));
+}
+
+function pollTab(tab) {
+  if (scanInFlight.has(tab.id) || watchQueues.has(tab.id)) return;
+  scanInFlight.add(tab.id);
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    scanInFlight.delete(tab.id);
+    const last = scanFailures.get(tab.id) || 0;
+    if (Date.now() - last > 30000) { scanFailures.set(tab.id, Date.now()); diagnostic('scan-timeout', tab.id); }
+  }, 2500);
+  chrome.tabs.sendMessage(tab.id, { type: 'PING_SCAN' }, res => {
+    const err = chrome.runtime.lastError;
+    if (expired) return;
+    clearTimeout(timer);
+    scanInFlight.delete(tab.id);
+    if (err) {
+      if (/receiving end does not exist/i.test(String(err.message || ''))) injectWatchersIntoTab(tab.id);
+      return;
+    }
+    if (res && res.snapshot) {
+      scanFailures.delete(tab.id);
+      processSnapshot(tab, res.snapshot).catch(() => diagnostic('snapshot-error', tab.id));
+    } else if (res && res.ok && !res.snapshot) injectWatchersIntoTab(tab.id);
+  });
 }
 
 async function pollOpenChatTabs() {
@@ -174,16 +261,12 @@ async function pollOpenChatTabs() {
     }
 
     ensureActiveTabPolling();
+    for (const entry of activeTabToasts.values()) if (entry.via !== 'chrome') listenForVizBridgeToastClick(entry.id, entry.target);
 
     for (const tab of liveTabs) {
       protectChatTabFromDiscard(tab);
       if (tab.status && tab.status !== 'complete') continue;
-      chrome.tabs.sendMessage(tab.id, { type: 'PING_SCAN' }, (_res) => {
-        const err = chrome.runtime.lastError;
-        if (err && /receiving end does not exist/i.test(String(err.message || ''))) {
-          injectWatchersIntoTab(tab.id);
-        }
-      });
+      pollTab(tab);
     }
   } catch (_err) {
     // Ignore transient query errors
@@ -194,149 +277,13 @@ async function pollOpenChatTabs() {
 
 async function dismissDoneToastIfTabFocused(tabId, windowId = null) {
   if (!tabId) return;
-  const entry = activeTabToasts.get(tabId);
-  if (!entry || entry.kind !== 'done') return;
-
   try {
-    let winId = windowId;
-    if (!winId) {
-      const tab = await chrome.tabs.get(tabId);
-      if (!tab || !tab.active) return;
-      winId = tab.windowId;
-    }
-    if (winId) {
-      const win = await chrome.windows.get(winId);
-      if (!win || !win.focused || win.state === 'minimized') return;
-    }
-    await dismissVizBridgeToastForTab(tabId);
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active) return;
+    const win = await chrome.windows.get(windowId || tab.windowId);
+    if (!win || !win.focused || win.state === 'minimized') return;
+    await dismissVizBridgeToastForTab(tabId, entry => entry.kind === 'done');
   } catch (_err) {}
-}
-
-function clearTabDoneTimer(tabId) {
-  const st = tabStreamStates.get(tabId);
-  if (st && st.doneTimer) {
-    clearTimeout(st.doneTimer);
-    st.doneTimer = null;
-  }
-}
-
-function queryTabDoneVerification(tabId, timeoutMs = 1500) {
-  return new Promise((resolve) => {
-    if (!tabId || !chrome.tabs || !chrome.tabs.sendMessage) {
-      resolve(null);
-      return;
-    }
-    let settled = false;
-    const finish = (val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(val);
-    };
-    const timer = setTimeout(() => finish({ timedOut: true }), timeoutMs);
-    try {
-      chrome.tabs.sendMessage(tabId, { type: 'VERIFY_RESPONSE_DONE' }, (res) => {
-        if (chrome.runtime.lastError) {
-          finish({ error: chrome.runtime.lastError.message || 'unreachable' });
-          return;
-        }
-        finish(res || null);
-      });
-    } catch (_err) {
-      finish({ error: 'send-failed' });
-    }
-  });
-}
-
-function scheduleVerifyResponseDone(tabId, delayMs = DONE_SETTLE_MS, deferCount = 0) {
-  const st = tabStreamStates.get(tabId);
-  if (!st) return;
-  clearTabDoneTimer(tabId);
-
-  const snapshotStartedAt = st.startedAt;
-  const snapshotStoppedAt = st.stoppedAt || Date.now();
-  st.doneTimer = setTimeout(async () => {
-    const live = tabStreamStates.get(tabId);
-    if (!live) return;
-    live.doneTimer = null;
-
-    if (live.working || live.waitingApproval) return;
-    if (live.lastApprovalAt && Date.now() - live.lastApprovalAt < APPROVAL_SUPPRESS_DONE_MS) {
-      live.startedAt = 0;
-      live.stoppedAt = 0;
-      return;
-    }
-    const activeToast = activeTabToasts.get(tabId);
-    if (activeToast && activeToast.kind === 'approval') {
-      live.startedAt = 0;
-      live.stoppedAt = 0;
-      return;
-    }
-
-    // Verify tab still exists and query live DOM before firing Finished
-    let tabExists = true;
-    try {
-      await chrome.tabs.get(tabId);
-    } catch (_err) {
-      tabExists = false;
-    }
-    if (!tabExists) {
-      tabStreamStates.delete(tabId);
-      return;
-    }
-
-    const check = await queryTabDoneVerification(tabId);
-    const after = tabStreamStates.get(tabId);
-    if (!after || after.working || after.waitingApproval) return;
-    if (after.lastApprovalAt && Date.now() - after.lastApprovalAt < APPROVAL_SUPPRESS_DONE_MS) {
-      after.startedAt = 0;
-      after.stoppedAt = 0;
-      return;
-    }
-
-    if (check && check.ok) {
-      if (check.isEmptyLanding || check.recentRouteSwitch) {
-        after.startedAt = 0;
-        after.stoppedAt = 0;
-        return;
-      }
-      if (check.hasActiveApproval) {
-        after.waitingApproval = true;
-        after.lastApprovalAt = Date.now();
-        after.startedAt = 0;
-        after.stoppedAt = 0;
-        return;
-      }
-      if (check.working || check.streaming || check.busy) {
-        after.working = true;
-        return;
-      }
-      if (typeof check.quietMs === 'number' && check.quietMs < DONE_MIN_QUIET_MS && deferCount < DONE_MAX_DEFERS) {
-        const nextDelay = Math.max(1200, DONE_MIN_QUIET_MS - check.quietMs + 350);
-        scheduleVerifyResponseDone(tabId, nextDelay, deferCount + 1);
-        return;
-      }
-      if (check.title) after.title = check.title;
-      if (check.platform) after.platform = check.platform;
-      if (typeof check.tabFocused === 'boolean') after.tabFocused = check.tabFocused;
-    }
-
-    // Measure actual active generation time (excluding the post-stop settle timer)
-    const activeDurationMs = (after.stoppedAt || snapshotStoppedAt) - (after.startedAt || snapshotStartedAt);
-    after.startedAt = 0;
-    after.stoppedAt = 0;
-    if (!Number.isFinite(activeDurationMs) || activeDurationMs < DONE_MIN_ACTIVE_MS) return;
-
-    const chatTitle = cleanChatTitle(after.title, after.platform);
-    triggerAlert({
-      kind: 'done',
-      platform: after.platform,
-      title: `${after.platform} Finished`,
-      message: `${chatTitle} finished generating its response.`,
-      sender: after.sender,
-      tabFocused: after.tabFocused
-    }).catch(() => {});
-  }, delayMs);
 }
 
 async function reinjectContentScriptsIntoOpenTabs() {
@@ -526,9 +473,9 @@ function listenForVizBridgeToastClick(toastId, target, errCount = 0, isContinuat
   const finishListener = (removeEntry = false) => {
     activeToastListeners.delete(toastId);
     if (removeEntry) {
-      const cur = activeTabToasts.get(target.tabId);
+      const cur = activeTabToasts.get(toastId);
       if (cur && cur.id === toastId) {
-        activeTabToasts.delete(target.tabId);
+        activeTabToasts.delete(toastId);
         persistActiveTabToasts();
       }
     }
@@ -538,9 +485,9 @@ function listenForVizBridgeToastClick(toastId, target, errCount = 0, isContinuat
     cache: 'no-store',
     referrerPolicy: 'no-referrer'
   })
-    .then((res) => (res.ok ? res.json() : null))
+    .then((res) => { if (!res.ok) throw Error('click-listener HTTP ' + res.status); return res.json(); })
     .then((data) => {
-      const cur = activeTabToasts.get(target.tabId);
+      const cur = activeTabToasts.get(toastId);
       if (!cur || cur.id !== toastId) {
         finishListener(false);
         return;
@@ -556,42 +503,44 @@ function listenForVizBridgeToastClick(toastId, target, errCount = 0, isContinuat
       }
     })
     .catch(() => {
-      const cur = activeTabToasts.get(target.tabId);
+      const cur = activeTabToasts.get(toastId);
       if (!cur || cur.id !== toastId) {
         finishListener(false);
         return;
       }
-      if (errCount < 2) {
+      if (errCount < 4) {
         setTimeout(() => {
-          const stillCur = activeTabToasts.get(target.tabId);
+          const stillCur = activeTabToasts.get(toastId);
           if (stillCur && stillCur.id === toastId) {
             listenForVizBridgeToastClick(toastId, target, errCount + 1, true);
           } else {
             finishListener(false);
           }
-        }, 1500);
+        }, Math.min(15000, 1500 * 2 ** errCount));
         return;
       }
-      finishListener(true);
+      diagnostic('click-listener-retry', target.tabId);
+      finishListener(false);
     });
 }
 
-async function dismissVizBridgeToastForTab(tabId) {
+async function dismissVizBridgeToastForTab(tabId, predicate = () => true) {
   if (!tabId) return;
-  const entry = activeTabToasts.get(tabId);
-  if (!entry || !entry.id) return;
-  activeTabToasts.delete(tabId);
-  activeToastListeners.delete(entry.id);
-  persistActiveTabToasts();
-  try {
-    await fetchWithTimeout(
-      `${VIZBRIDGE_NOTIFIER_URL}/dismiss/${encodeURIComponent(entry.id)}`,
-      { method: 'POST' },
-      900
-    );
-  } catch (_err) {
-    // Ignore if VizBridge isn't running
-  }
+  const entries = [...activeTabToasts.values()].filter(e => e.target && e.target.tabId === tabId && predicate(e));
+  if (!entries.length) return;
+  await Promise.all(entries.map(async entry => {
+    try {
+      if (entry.via === 'chrome') await chrome.notifications.clear(entry.id);
+      else {
+        const res = await fetchWithTimeout(VIZBRIDGE_NOTIFIER_URL + '/dismiss/' + encodeURIComponent(entry.id),
+          { method: 'POST' }, 900);
+        if (!res.ok) throw Error('dismiss failed');
+      }
+      activeTabToasts.delete(entry.id);
+      activeToastListeners.delete(entry.id);
+    } catch (_err) { diagnostic('dismiss-failed', tabId, entry.kind); }
+  }));
+  await persistActiveTabToasts();
 }
 
 function resolveActivePreset(settings, kind, presetOverride) {
@@ -602,7 +551,7 @@ function resolveActivePreset(settings, kind, presetOverride) {
     : normalizePreset(settings.soundPreset, 'marimba');
 }
 
-async function sendToVizBridgeDesktop({ kind, platform, title, message, settings, target, force, presetOverride, tabTitle = '' }) {
+async function sendToVizBridgeDesktop({ eventId, kind, platform, title, message, settings, target, force, presetOverride, tabTitle = '' }) {
   const activePreset = resolveActivePreset(settings, kind, presetOverride);
   try {
     const res = await fetchWithTimeout(
@@ -611,6 +560,7 @@ async function sendToVizBridgeDesktop({ kind, platform, title, message, settings
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          eventId,
           kind,
           platform,
           badge: platform,
@@ -627,16 +577,21 @@ async function sendToVizBridgeDesktop({ kind, platform, title, message, settings
           force: Boolean(force)
         })
       },
-      1500
+      3500
     );
     if (!res.ok) return { delivered: false, error: `HTTP ${res.status}` };
     const data = await res.json();
-    if (!data || !data.ok) return { delivered: false, skipped: data && data.skipped };
+    if (!data || !data.ok || data.rendered === false) return { delivered: false, skipped: data && data.skipped, error: data && data.error };
 
     if (target && target.tabId && data.id) {
-      activeTabToasts.set(target.tabId, { id: data.id, kind, target });
-      persistActiveTabToasts();
+      activeTabToasts.set(data.id, { id: data.id, eventId, kind, target, via: 'vizbridge' });
+      await persistActiveTabToasts();
       listenForVizBridgeToastClick(data.id, target);
+    }
+    if (data.rendered !== true) diagnostic('desktop-ack-legacy', target && target.tabId);
+    if (data.soundStatus === 'failed') {
+      diagnostic('desktop-sound-failed', target && target.tabId);
+      if (!(await playFallbackChime(settings, kind, activePreset))) diagnostic('sound-failed', target && target.tabId);
     }
     return { delivered: true, via: 'vizbridge', id: data.id, preset: activePreset };
   } catch (err) {
@@ -714,23 +669,25 @@ async function ensureOffscreenDocument() {
 }
 
 async function playFallbackChime(settings, kind, presetOverride) {
-  if (!settings.soundEnabled) return;
+  if (!settings.soundEnabled) return false;
   const activePreset = resolveActivePreset(settings, kind, presetOverride);
   try {
     await ensureOffscreenDocument();
-    await chrome.runtime.sendMessage({
+    const res = await chrome.runtime.sendMessage({
       target: 'offscreen',
       type: 'PLAY_SOUND',
       preset: activePreset,
       volume: Math.min(1, Math.max(0.1, Number(settings.volume) || 0.65)),
       kind: kind || 'approval'
     });
-  } catch (_err) {}
+    return Boolean(res && res.ok);
+  } catch (_err) { return false; }
 }
 
 async function isSenderActivelyFocused(sender, msg) {
-  const tab = sender && sender.tab;
+  let tab = sender && sender.tab;
   if (!tab) return false;
+  try { tab = await chrome.tabs.get(tab.id); } catch (_err) {}
   if (!tab.active) return false;
   if (msg && msg.tabFocused === false) return false;
   try {
@@ -753,6 +710,7 @@ async function setPendingBadge(tabId, active) {
 }
 
 async function triggerAlert({
+  eventId = crypto.randomUUID(),
   kind,
   platform,
   title,
@@ -777,31 +735,8 @@ async function triggerAlert({
   const windowId = sender && sender.tab ? sender.tab.windowId : null;
   const target = tabId ? { tabId, windowId } : null;
 
-  const now = Date.now();
-  const cooldownMs = Math.max(0, Number(settings.cooldownSec) || 3) * 1000;
-  const cooldownKey = `${tabId != null ? tabId : 'global'}:${kind}`;
-  const prevAt = lastAlertByTabKind.get(cooldownKey) || 0;
-  if (!force && now - prevAt < cooldownMs) {
-    return { skipped: 'cooldown' };
-  }
-  lastAlertByTabKind.set(cooldownKey, now);
-
-  if (tabId && kind === 'done') {
-    const existing = activeTabToasts.get(tabId);
-    if (!force && existing && existing.kind === 'approval') {
-      return { skipped: 'approval-active' };
-    }
-    if (existing && existing.kind === 'done') {
-      await dismissVizBridgeToastForTab(tabId);
-    }
-  }
-
-  if (tabId && kind === 'approval') {
-    await setPendingBadge(tabId, true);
-    if (activeTabToasts.has(tabId)) {
-      await dismissVizBridgeToastForTab(tabId);
-    }
-  }
+  if (tabId && kind === 'approval') await setPendingBadge(tabId, true);
+  if (!settings.notifyDesktop && !settings.soundEnabled && !force) return { skipped: 'no-channels' };
 
   const activePreset = resolveActivePreset(settings, kind, presetOverride);
   let deliveredVia = 'none';
@@ -810,6 +745,7 @@ async function triggerAlert({
   if (settings.notifyDesktop || force) {
     const senderTabTitle = (sender && sender.tab && sender.tab.title) ? sender.tab.title : '';
     const vbRes = await sendToVizBridgeDesktop({
+      eventId,
       kind,
       platform: platform || 'AI Chat',
       title,
@@ -822,13 +758,13 @@ async function triggerAlert({
     });
     if (vbRes.delivered) {
       deliveredVia = 'vizbridge';
-    }
+    } else diagnostic('desktop-fallback', tabId, vbRes.error || vbRes.skipped || 'unconfirmed');
   }
 
   // 2. Fallback path (if VizBridge Desktop is closed): Chrome notification + offscreen sound
   if (deliveredVia !== 'vizbridge') {
     if (settings.notifyDesktop || force) {
-      const notifId = `vb-${kind}-${now}`;
+      const notifId = 'vb-' + eventId;
       if (target) {
         await saveNotificationTarget(notifId, target);
       }
@@ -843,14 +779,16 @@ async function triggerAlert({
           silent: true
         });
         deliveredVia = 'chrome';
-      } catch (_err) {}
+        if (target) { activeTabToasts.set(notifId, { id: notifId, eventId, kind, target, via: 'chrome' }); await persistActiveTabToasts(); }
+      } catch (_err) { diagnostic('chrome-delivery-failed', tabId); }
     }
-    await playFallbackChime(settings, kind, activePreset);
+    const sound = await playFallbackChime(settings, kind, activePreset);
+    if (settings.soundEnabled && !sound) diagnostic('sound-failed', tabId);
+    if (deliveredVia === 'none' && sound) deliveredVia = 'sound';
   }
 
-  if (!force) {
-    await recordAlertStat(message);
-  }
+  if (deliveredVia === 'none') return { ok: false, error: 'all-channels-failed' };
+  if (!force) { try { await recordAlertStat(message); } catch (_err) {} }
   return { ok: true, via: deliveredVia, preset: activePreset, workerVersion: WORKER_PROTOCOL_VERSION };
 }
 
@@ -910,24 +848,28 @@ chrome.notifications.onClicked.addListener(async (notifId) => {
   await focusTabTarget(target);
   await removeNotificationTarget(notifId);
   chrome.notifications.clear(notifId);
+  activeTabToasts.delete(notifId);
+  persistActiveTabToasts();
 });
 
 chrome.notifications.onClosed.addListener((notifId) => {
   removeNotificationTarget(notifId);
+  activeTabToasts.delete(notifId);
+  persistActiveTabToasts();
 });
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
-  setPendingBadge(tabId, false);
   rememberWindowState(windowId);
   dismissDoneToastIfTabFocused(tabId, windowId);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  clearTabDoneTimer(tabId);
-  tabStreamStates.delete(tabId);
-  dismissVizBridgeToastForTab(tabId);
-  lastAlertByTabKind.delete(`${tabId}:approval`);
-  lastAlertByTabKind.delete(`${tabId}:done`);
+  enqueueTab(tabId, async () => {
+    await dismissVizBridgeToastForTab(tabId);
+    watchStates.delete(tabId);
+    scanFailures.delete(tabId);
+    await chrome.storage.session.remove(WATCH_KEY + tabId);
+  }).catch(() => {});
 });
 
 if (chrome.windows && chrome.windows.onFocusChanged) {
@@ -971,193 +913,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.target === 'offscreen') return false;
 
-  if (msg.type === 'APPROVAL_DETECTED') {
-    (async () => {
-      const tabId = sender && sender.tab ? sender.tab.id : null;
-      if (tabId != null) {
-        clearTabDoneTimer(tabId);
-        const st = tabStreamStates.get(tabId) || {
-          working: false,
-          startedAt: 0,
-          stoppedAt: 0,
-          waitingApproval: false,
-          lastApprovalAt: 0,
-          doneTimer: null
-        };
-        st.waitingApproval = true;
-        st.working = false;
-        st.startedAt = 0;
-        st.stoppedAt = 0;
-        st.lastApprovalAt = Date.now();
-        tabStreamStates.set(tabId, st);
-      }
-      const platform = String(msg.platform || 'AI Chat').trim() || 'AI Chat';
-      const chatTitle = cleanChatTitle(msg.title, platform);
-      const body = msg.snippet
-        ? `${chatTitle}: ${msg.snippet}`
-        : `${chatTitle} is waiting for your approval (click to jump to tab).`;
-      const res = await triggerAlert({
-        kind: 'approval',
-        platform,
-        title: `${platform} Approval Needed`,
-        message: body,
-        sender,
-        tabFocused: msg.tabFocused
-      });
-      sendResponse(res);
-    })();
-    return true;
-  }
-
-  if (msg.type === 'ROUTE_CHANGED') {
-    const tabId = sender && sender.tab ? sender.tab.id : null;
-    if (tabId != null) {
-      clearTabDoneTimer(tabId);
-      tabStreamStates.delete(tabId);
-    }
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.type === 'STREAM_STATE') {
-    const tabId = sender && sender.tab ? sender.tab.id : null;
-    if (tabId == null) {
+  if (msg.type === 'WATCH_STATE') {
+    processSnapshot(sender.tab, msg.snapshot).then(sendResponse, () => {
+      diagnostic('snapshot-error', sender.tab && sender.tab.id);
       sendResponse({ ok: false });
-      return false;
-    }
-
-    const now = Date.now();
-    const platform = String(msg.platform || 'AI Chat').trim() || 'AI Chat';
-    const title = String(msg.title || platform);
-    const prev = tabStreamStates.get(tabId) || {
-      working: false,
-      startedAt: 0,
-      stoppedAt: 0,
-      waitingApproval: false,
-      lastApprovalAt: 0,
-      doneTimer: null
-    };
-
-    const isWorking = Boolean(msg.working || msg.streaming || msg.busy);
-
-    if (msg.hasActiveApproval) {
-      clearTabDoneTimer(tabId);
-      prev.working = false;
-      prev.waitingApproval = true;
-      prev.startedAt = 0;
-      prev.stoppedAt = 0;
-      prev.lastApprovalAt = now;
-      prev.platform = platform;
-      prev.title = title;
-      prev.tabFocused = msg.tabFocused;
-      prev.sender = sender;
-      tabStreamStates.set(tabId, prev);
-      sendResponse({ ok: true, state: 'paused-for-approval' });
-      return false;
-    }
-
-    if (isWorking) {
-      // Only allow an actual streaming signal to start a new turn; generic busy spinners only continue an active turn
-      if (!prev.working && !msg.streaming) {
-        sendResponse({ ok: true, state: 'ignored-busy-without-stream' });
-        return false;
-      }
-      clearTabDoneTimer(tabId);
-      const incomingStart = Number(msg.streamStartedAt) || now;
-      prev.working = true;
-      prev.waitingApproval = false;
-      prev.startedAt = prev.startedAt > 0 ? Math.min(prev.startedAt, incomingStart) : incomingStart;
-      prev.stoppedAt = 0;
-      prev.platform = platform;
-      prev.title = title;
-      prev.tabFocused = msg.tabFocused;
-      prev.sender = sender;
-      tabStreamStates.set(tabId, prev);
-      sendResponse({ ok: true, state: 'working' });
-      return false;
-    }
-
-    // Working stopped — verify cleanly after settle window inside unthrottled MV3 service worker
-    prev.working = false;
-    prev.platform = platform;
-    prev.title = title;
-    prev.tabFocused = msg.tabFocused;
-    prev.sender = sender;
-    if (!prev.startedAt) {
-      prev.startedAt = Number(msg.streamStartedAt) || 0;
-    }
-    prev.stoppedAt = Number(msg.streamStoppedAt) || now;
-
-    if (msg.isEmptyLanding || !prev.startedAt) {
-      clearTabDoneTimer(tabId);
-      prev.startedAt = 0;
-      prev.stoppedAt = 0;
-      tabStreamStates.set(tabId, prev);
-      sendResponse({ ok: true, state: 'ignored-empty-or-unstarted' });
-      return false;
-    }
-
-    if (prev.waitingApproval || (prev.lastApprovalAt && now - prev.lastApprovalAt < APPROVAL_SUPPRESS_DONE_MS)) {
-      clearTabDoneTimer(tabId);
-      prev.startedAt = 0;
-      prev.stoppedAt = 0;
-      tabStreamStates.set(tabId, prev);
-      sendResponse({ ok: true, state: 'suppressed-after-approval' });
-      return false;
-    }
-
-    tabStreamStates.set(tabId, prev);
-    scheduleVerifyResponseDone(tabId, DONE_SETTLE_MS, 0);
-    sendResponse({ ok: true, state: 'pending-done' });
-    return false;
-  }
-
-  if (msg.type === 'RESPONSE_DONE') {
-    (async () => {
-      const tabId = sender && sender.tab ? sender.tab.id : null;
-      if (tabId != null) {
-        clearTabDoneTimer(tabId);
-        const st = tabStreamStates.get(tabId);
-        if (st && (st.waitingApproval || (st.lastApprovalAt && Date.now() - st.lastApprovalAt < APPROVAL_SUPPRESS_DONE_MS))) {
-          sendResponse({ skipped: 'approval-active' });
-          return;
-        }
-      }
-      const platform = String(msg.platform || 'AI Chat').trim() || 'AI Chat';
-      const chatTitle = cleanChatTitle(msg.title, platform);
-      const res = await triggerAlert({
-        kind: 'done',
-        platform,
-        title: `${platform} Finished`,
-        message: `${chatTitle} finished generating its response.`,
-        sender,
-        tabFocused: msg.tabFocused
-      });
-      sendResponse(res);
-    })();
+    });
     return true;
   }
-
-  if (msg.type === 'APPROVAL_CLEARED' || msg.type === 'TAB_FOCUSED') {
-    if (sender && sender.tab && sender.tab.id) {
-      setPendingBadge(sender.tab.id, false);
-      if (msg.type === 'APPROVAL_CLEARED') {
-        clearTabDoneTimer(sender.tab.id);
-        const st = tabStreamStates.get(sender.tab.id);
-        if (st) {
-          st.waitingApproval = false;
-          st.startedAt = 0;
-          st.stoppedAt = 0;
-        }
-        const active = activeTabToasts.get(sender.tab.id);
-        if (active && active.kind === 'approval') {
-          dismissVizBridgeToastForTab(sender.tab.id);
-        }
-      } else if (msg.type === 'TAB_FOCUSED') {
-        dismissDoneToastIfTabFocused(sender.tab.id, sender.tab.windowId);
-      }
-    }
-    sendResponse({ ok: true });
+  if (['APPROVAL_DETECTED', 'STREAM_STATE', 'RESPONSE_DONE', 'ROUTE_CHANGED'].includes(msg.type)) {
+    if (sender.tab) injectWatchersIntoTab(sender.tab.id);
+    sendResponse({ ok: false, error: 'watcher-upgrade-needed' });
     return false;
   }
 
@@ -1198,6 +963,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         settings,
         stats,
         bridge,
+        diagnostics: await getDiagnostics(),
         workerVersion: WORKER_PROTOCOL_VERSION,
         manifestVersion: manifest.version || ''
       });
@@ -1230,5 +996,4 @@ if (chrome.storage && chrome.storage.onChanged) {
 
 // Bootstrap alarm, restore pinned toast click listeners, and kick off open-tab polling on worker wake
 ensureKeepaliveAlarm();
-restoreActiveToastListeners().catch(() => {});
-pollOpenChatTabs().catch(() => {});
+restoreActiveToastListeners().then(() => pollOpenChatTabs()).catch(() => {});

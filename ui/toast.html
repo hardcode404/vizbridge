@@ -52,6 +52,25 @@
       gap: 6px;
     }
 
+    /* Keep the stack wheel-scrollable without native scrollbar flashes.
+       The slide-in/out transform extends past the right edge temporarily. */
+    #cards {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 470px;
+      min-width: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      scrollbar-width: none;
+    }
+
+    #cards::-webkit-scrollbar {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+
     .stack-toolbar {
       display: flex;
       justify-content: flex-end;
@@ -82,6 +101,7 @@
     .toast-card {
       position: relative;
       display: flex;
+      flex: 0 0 auto;
       flex-direction: column;
       padding: 12px 13px 11px 16px;
       border-radius: 12px;
@@ -355,7 +375,7 @@
     <div id="clearAllBar" class="stack-toolbar hidden">
       <button id="btnClearAll" type="button" class="btn-clear-all">Clear all</button>
     </div>
-    <div id="cards" style="display:flex;flex-direction:column;gap:6px;"></div>
+    <div id="cards"></div>
   </div>
 
   <script>
@@ -367,7 +387,7 @@
       const clearAllBar = document.getElementById('clearAllBar');
       const btnClearAll = document.getElementById('btnClearAll');
       const activeToasts = new Map();
-      const MAX_VISIBLE = 5;
+
       let audioCtx = null;
 
       function getAudioContext() {
@@ -496,9 +516,13 @@
         barOvertone.stop(startTime + 0.08);
       }
 
-      function playNotificationSound(preset, volumePct, kind) {
+      async function playNotificationSound(preset, volumePct, kind) {
         try {
           const ctx = getAudioContext();
+          if (ctx.state !== 'running') {
+            await Promise.race([ctx.resume(), new Promise(resolve => setTimeout(resolve, 700))]);
+            if (ctx.state !== 'running') return false;
+          }
           const bus = createMasterBus(ctx, volumePct);
           const t0 = ctx.currentTime + 0.015;
           const selected = normalizePreset(preset, kind);
@@ -544,9 +568,8 @@
 
           playMarimbaBar(ctx, bus, { freq: 293.66, startTime: t0, duration: 0.36, peakGain: 0.48 });
           playMarimbaBar(ctx, bus, { freq: 440.00, startTime: t0 + 0.13, duration: 0.54, peakGain: 0.54 });
-        } catch (_err) {
-          // Ignore audio error
-        }
+          return true;
+        } catch (_err) { return false; }
       }
 
       function formatAgeShort(createdAt) {
@@ -644,11 +667,7 @@
       function showToastCard(payload) {
         if (!payload || !payload.id) return;
 
-        // Evict oldest toast if stack is full
-        while (activeToasts.size >= MAX_VISIBLE) {
-          const oldestId = activeToasts.keys().next().value;
-          removeToast(oldestId, 'replaced', true);
-        }
+        if (activeToasts.has(payload.id)) return;
 
         const kind = payload.kind || 'approval';
         const durationMs = Math.max(3000, Math.min(30000, Number(payload.durationMs) || 12000));
@@ -799,11 +818,14 @@
         void fill.offsetWidth;
         fill.style.transform = 'scaleX(0)';
 
-        if (payload.playSound !== false) {
-          playNotificationSound(payload.soundPreset || (kind === 'done' ? 'cadence' : 'marimba'), payload.volume ?? 65, kind);
-        }
-
         syncHeight();
+        cardsEl.scrollTop = cardsEl.scrollHeight;
+        const sound = payload.playSound !== false
+          ? playNotificationSound(payload.soundPreset || (kind === 'done' ? 'cadence' : 'marimba'), payload.volume ?? 65, kind)
+          : Promise.resolve('disabled');
+        Promise.resolve(sound).then(result => window.toastApi.reportRendered(payload.id,
+          result === 'disabled' ? 'disabled' : result === false ? 'failed' : 'scheduled'),
+          () => window.toastApi.reportRendered(payload.id, 'failed'));
       }
 
       window.toastApi.onShowToast((payload) => {

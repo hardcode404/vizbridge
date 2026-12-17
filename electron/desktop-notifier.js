@@ -213,6 +213,7 @@ function createDesktopNotifier({
 
   // Map<id, { kind, instanceId, approvalId, onClick, settled, result, waiters: Set<fn>, cleanupTimer }>
   const toastRecords = new Map();
+  const deliveryRecords = new Map();
   // Map<approvalKey, toastId> for auto-dismissing answered internal approvals
   const approvalToastMap = new Map();
 
@@ -269,8 +270,15 @@ function createDesktopNotifier({
       settleToastRecord(id, { clicked: false, reason });
     });
 
-    electron.ipcMain.on('toast:resize', (_event, height) => {
-      positionToastWindow(height);
+    electron.ipcMain.on('toast:resize', (event, height) => {
+      if (toastWindow && event.sender === toastWindow.webContents) positionToastWindow(height);
+    });
+    electron.ipcMain.on('toast:rendered', (event, payload) => {
+      if (!toastWindow || event.sender !== toastWindow.webContents || !payload) return;
+      const rec = toastRecords.get(String(payload.id));
+      if (!rec || rec.settled) return;
+      if (!toastWindow.isVisible()) return;
+      confirmRender(rec, { rendered: true, soundStatus: payload.soundStatus || 'unknown' });
     });
   }
 
@@ -311,23 +319,36 @@ function createDesktopNotifier({
       }
     } catch (_err) {}
 
-    toastWindow.loadFile(toastHtmlPath);
+    const loadingWindow = toastWindow;
 
     toastWindow.webContents.once('did-finish-load', () => {
       toastReady = true;
       syncTheme();
       const queued = pendingQueue.splice(0, pendingQueue.length);
       for (const item of queued) {
-        if (toastWindow && !toastWindow.isDestroyed()) {
+        const rec = toastRecords.get(item.id);
+        if (rec && !rec.settled && toastWindow && !toastWindow.isDestroyed()) {
           toastWindow.webContents.send('toast:show', item);
         }
       }
     });
 
-    toastWindow.on('closed', () => {
-      toastWindow = null;
+    const failWindow = () => {
+      if (toastWindow !== loadingWindow) return;
+      for (const rec of toastRecords.values()) {
+        if (!rec.settled) {
+          if (!rec.renderResult) confirmRender(rec, { rendered: false, error: 'renderer-unavailable' });
+          settleToastRecord(rec.id, { clicked: false, reason: 'renderer-unavailable' });
+        }
+      }
+      pendingQueue = [];
       toastReady = false;
-    });
+      toastWindow = null;
+      try { if (!loadingWindow.isDestroyed()) loadingWindow.destroy(); } catch (_err) {}
+    };
+    loadingWindow.webContents.on('render-process-gone', failWindow);
+    loadingWindow.on('closed', failWindow);
+    loadingWindow.loadFile(toastHtmlPath).catch(failWindow);
 
     return toastWindow;
   }
@@ -338,11 +359,37 @@ function createDesktopNotifier({
     }
   }
 
+  function confirmRender(rec, result) {
+    if (rec.renderResult) return;
+    rec.renderResult = result;
+    if (rec.renderTimer) clearTimeout(rec.renderTimer);
+    for (const resolve of rec.renderWaiters) resolve(result);
+    rec.renderWaiters.clear();
+    if (rec.eventId) {
+      const entry = deliveryRecords.get(rec.eventId);
+      if (entry && entry.result.id === rec.id) {
+        if (result.rendered) entry.renderResult = result;
+        else deliveryRecords.delete(rec.eventId);
+      }
+    }
+  }
+
+  function waitForRendered(id, eventId) {
+    const cached = deliveryRecords.get(eventId);
+    if (cached && cached.result.id === id && cached.renderResult) return Promise.resolve(cached.renderResult);
+    const rec = toastRecords.get(id);
+    if (!rec) return Promise.resolve({ rendered: false, error: 'toast-missing' });
+    if (rec.renderResult) return Promise.resolve(rec.renderResult);
+    return new Promise(resolve => rec.renderWaiters.add(resolve));
+  }
+
   function settleToastRecord(id, result) {
     const rec = toastRecords.get(id);
     if (!rec || rec.settled) return;
     rec.settled = true;
     rec.result = result;
+    pendingQueue = pendingQueue.filter(item => item.id !== id);
+    if (!rec.renderResult) confirmRender(rec, { rendered: false, error: result.reason || 'dismissed-before-render' });
     if (rec.approvalKey && approvalToastMap.get(rec.approvalKey) === id) {
       approvalToastMap.delete(rec.approvalKey);
     }
@@ -358,7 +405,8 @@ function createDesktopNotifier({
 
   function handleToastClicked(id) {
     const rec = toastRecords.get(id);
-    if (!rec) return;
+    if (!rec || rec.settled) return;
+    if (electron && !rec.renderResult) confirmRender(rec, { rendered: true, soundStatus: 'unknown' });
     if (toastWindow && !toastWindow.isDestroyed()) {
       try { toastWindow.blur(); } catch (_err) {}
     }
@@ -414,6 +462,10 @@ function createDesktopNotifier({
       return { ok: false, skipped: 'disabled' };
     }
 
+    const eventId = typeof opts.eventId === 'string' ? opts.eventId.slice(0, 128) : '';
+    const now = Date.now();
+    for (const [key, entry] of deliveryRecords) if (now - entry.at > 30 * 60 * 1000) deliveryRecords.delete(key);
+    if (eventId && deliveryRecords.has(eventId)) return deliveryRecords.get(eventId).result;
     const id = `vb-toast-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const kind = sanitizeKind(opts.kind);
     const playSound = opts.soundEnabled !== undefined
@@ -452,6 +504,7 @@ function createDesktopNotifier({
     const approvalKey = opts.instanceId && opts.approvalId ? `${opts.instanceId}:${opts.approvalId}` : '';
     const ttlMs = pinOnTimeout ? PINNED_RECORD_TTL_MS : (durationMs + 6000);
     const cleanupTimer = setTimeout(() => {
+      if (toastWindow && !toastWindow.isDestroyed() && toastReady) toastWindow.webContents.send('toast:dismiss', id);
       settleToastRecord(id, { clicked: false, reason: 'expired' });
     }, ttlMs);
     if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
@@ -470,6 +523,7 @@ function createDesktopNotifier({
       settled: false,
       result: null,
       waiters: new Set(),
+      eventId, renderResult: null, renderWaiters: new Set(), renderTimer: null,
       cleanupTimer
     };
     toastRecords.set(id, record);
@@ -477,17 +531,28 @@ function createDesktopNotifier({
       approvalToastMap.set(approvalKey, id);
     }
 
-    const win = ensureToastWindow();
-    if (win) {
-      if (toastReady && !win.isDestroyed()) {
+    const result = { ok: true, id, port: activePort, payload };
+    if (eventId) {
+      deliveryRecords.set(eventId, { result, at: now });
+      if (deliveryRecords.size > 500) deliveryRecords.delete(deliveryRecords.keys().next().value);
+    }
+    if (!electron) return result; // Headless HTTP tests use a record-only notifier.
+    record.renderTimer = setTimeout(() => {
+      confirmRender(record, { rendered: false, error: 'renderer-ack-timeout' });
+      dismiss(id);
+    }, 2400);
+    try {
+      const win = ensureToastWindow();
+      if (win && toastReady && !win.isDestroyed()) {
         syncTheme();
         win.webContents.send('toast:show', payload);
-      } else {
-        pendingQueue.push(payload);
-      }
+      } else if (win) pendingQueue.push(payload);
+      else { confirmRender(record, { rendered: false, error: 'renderer-unavailable' }); dismiss(id); }
+    } catch (_err) {
+      confirmRender(record, { rendered: false, error: 'renderer-unavailable' });
+      dismiss(id);
     }
-
-    return { ok: true, id, port: activePort, payload };
+    return result;
   }
 
   function waitForToastEvent(id, timeoutMs = EVENT_WAIT_TIMEOUT_MS) {
@@ -536,6 +601,7 @@ function createDesktopNotifier({
       sendJson(req, res, 200, {
         ok: true,
         app: s.brandTitle || 'VizBridge',
+        deliveryProtocol: 2,
         port: activePort,
         enabled: s.desktopNotificationsEnabled !== false,
         soundEnabled: s.desktopNotificationSound !== false,
@@ -550,6 +616,7 @@ function createDesktopNotifier({
       try {
         const body = await readJsonBody(req);
         const result = notify({
+          eventId: body.eventId,
           kind: body.kind || 'approval',
           platform: body.platform || 'AI Chat',
           badge: body.badge || body.platform || 'AI Chat',
@@ -566,7 +633,10 @@ function createDesktopNotifier({
           tabTitle: body.tabTitle,
           force: Boolean(body.force)
         });
-        sendJson(req, res, 200, result);
+        if (result.ok && electron) {
+          const rendered = await waitForRendered(result.id, typeof body.eventId === 'string' ? body.eventId.slice(0, 128) : '');
+          sendJson(req, res, 200, { ...result, ...rendered, ok: rendered.rendered });
+        } else sendJson(req, res, 200, result);
       } catch (err) {
         sendJson(req, res, 400, { ok: false, error: err && err.message ? err.message : 'Bad request' });
       }
@@ -650,6 +720,8 @@ function createDesktopNotifier({
     }
     toastRecords.clear();
     approvalToastMap.clear();
+    deliveryRecords.clear();
+    pendingQueue = [];
 
     if (toastWindow && !toastWindow.isDestroyed()) {
       try { toastWindow.destroy(); } catch (_err) {}

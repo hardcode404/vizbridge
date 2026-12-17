@@ -63,6 +63,19 @@ function syncChromeExtension(opts = {}) {
   }
 
   const prevManifest = readManifestSafe(targetDir);
+  const compareVersion = (a, b) => {
+    const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const diff = (x[i] || 0) - (y[i] || 0);
+      if (diff) return Math.sign(diff);
+    }
+    return 0;
+  };
+  if (prevManifest && compareVersion(prevManifest.version, srcManifest.version) > 0) {
+    return { ok: true, synced: true, updated: false, downgradePrevented: true,
+      name: prevManifest.name, version: prevManifest.version, bundledVersion: srcManifest.version,
+      installedVersion: prevManifest.version, sourceDir, targetDir, fileCount: listRelativeFiles(targetDir).length };
+  }
   const srcFiles = listRelativeFiles(sourceDir);
   const srcFileSet = new Set(srcFiles.map((f) => f.toLowerCase()));
 
@@ -255,6 +268,8 @@ function getChromeExtensionInfo(opts = {}) {
     name: (srcManifest && srcManifest.name) || (dstManifest && dstManifest.name) || 'VizBridge Chat Notifier',
     version: (srcManifest && srcManifest.version) || (dstManifest && dstManifest.version) || '1.0.0',
     installedVersion: (dstManifest && dstManifest.version) || null,
+    bundledVersion: (srcManifest && srcManifest.version) || null,
+    downgradePrevented: Boolean(syncResult && syncResult.downgradePrevented),
     sourceDir,
     targetDir,
     fileCount: dstManifest ? listRelativeFiles(targetDir).length : 0,

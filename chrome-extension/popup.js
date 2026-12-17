@@ -2,7 +2,7 @@
 'use strict';
 
 const VIZBRIDGE_NOTIFIER_URL = 'http://127.0.0.1:3789';
-const EXPECTED_WORKER_VERSION = 14;
+const EXPECTED_WORKER_VERSION = 15;
 const VALID_PRESETS = ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'];
 const LEGACY_PRESET_MAP = {
   antigravity: 'marimba',
@@ -151,7 +151,7 @@ async function savePatch(patch) {
 
 async function sendDirectTestToast({ kind, preset, volume, soundEnabled }) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 1500);
+  const timer = setTimeout(() => ctrl.abort(), 3500);
   try {
     const res = await fetch(`${VIZBRIDGE_NOTIFIER_URL}/notify`, {
       method: 'POST',
@@ -176,7 +176,7 @@ async function sendDirectTestToast({ kind, preset, volume, soundEnabled }) {
     });
     if (!res.ok) return { ok: false };
     const data = await res.json();
-    return { ok: Boolean(data && data.ok), via: 'vizbridge' };
+    return { ok: Boolean(data && data.ok && data.rendered !== false), via: 'vizbridge' };
   } catch (_err) {
     return { ok: false };
   } finally {
@@ -203,9 +203,33 @@ async function refreshConnectionState() {
   directBridgeReachable = Boolean((bridge && bridge.connected) || (directBridge && directBridge.connected));
 
   renderBridgeStatus({ bridge, workerStale, missingHostPerm, directBridge });
+  renderDiagnostics(res);
   return res;
 }
 
+function renderDiagnostics(res) {
+  const summary = el('diagSummary'), events = el('diagEvents');
+  if (!summary || !events) return;
+  const data = res && res.diagnostics;
+  if (!data) { summary.textContent = 'Diagnostics unavailable; reload extension.'; return; }
+  const tabs = data.tabs || [];
+  summary.textContent = [
+    'Extension v' + (res.manifestVersion || '?') + ' / worker ' + res.workerVersion,
+    'Desktop: ' + (res.bridge && res.bridge.connected ? 'connected' : 'fallback'),
+    'Watchers: ' + tabs.length,
+    ...tabs.map(t => (t.platform || 'AI Chat') + ' #' + t.tabId + ': ' + t.phase +
+      ' | scan ' + formatRelativeTime(t.lastScan) + ' | lock ' + (t.freezeLock || '?') +
+      ' | pending ' + t.pending + ' | failed ' + t.failed + (t.error ? ' | ' + t.error : ''))
+  ].join('\n');
+  events.replaceChildren();
+  for (const event of data.events || []) {
+    const row = document.createElement('div');
+    row.style.padding = '3px 0';
+    row.textContent = new Date(event.at).toLocaleTimeString() + ' ' + event.type +
+      (event.tabId ? ' #' + event.tabId : '') + (event.detail ? ' - ' + event.detail : '');
+    events.appendChild(row);
+  }
+}
 async function init() {
   const res = await refreshConnectionState();
   const settings = (res && res.settings) || {};
@@ -237,6 +261,8 @@ async function init() {
   }
 
   updateStatsLabel(stats);
+  el('btnRefreshDiag')?.addEventListener('click', () => refreshConnectionState().catch(() => {}));
+  el('diagnostics')?.addEventListener('toggle', () => { if (el('diagnostics').open) refreshConnectionState().catch(() => {}); });
 
   el('chkEnabled').addEventListener('change', (e) => savePatch({ enabled: e.target.checked }));
   el('chkDesktop').addEventListener('change', (e) => savePatch({ notifyDesktop: e.target.checked }));
@@ -312,7 +338,7 @@ async function init() {
           notifyDesktop
         });
       }
-      btn.textContent = testRes && testRes.via === 'vizbridge' ? 'VizBridge ✓' : 'Chrome ✓';
+      btn.textContent = !testRes || !testRes.ok ? 'Delivery failed' : testRes.via === 'vizbridge' ? 'VizBridge OK' : testRes.via === 'sound' ? 'Sound only' : 'Chrome OK';
     } finally {
       setTimeout(() => {
         btn.textContent = prev;

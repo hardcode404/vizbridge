@@ -127,8 +127,12 @@ function playMarimbaBar(ctx, dest, { freq, startTime, duration = 0.42, peakGain 
   barOvertone.stop(startTime + 0.08);
 }
 
-function synthesizeAlert(preset, volume, kind) {
+async function synthesizeAlert(preset, volume, kind) {
   const ctx = getAudioContext();
+  if (ctx.state !== 'running') {
+    await Promise.race([ctx.resume(), new Promise(resolve => setTimeout(resolve, 700))]);
+    if (ctx.state !== 'running') throw Error('Audio context not running');
+  }
   const bus = createMasterBus(ctx, volume);
   const t0 = ctx.currentTime + 0.015;
   const selected = normalizePreset(preset, kind);
@@ -168,11 +172,6 @@ function synthesizeAlert(preset, volume, kind) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || msg.target !== 'offscreen' || msg.type !== 'PLAY_SOUND') return false;
-  try {
-    synthesizeAlert(msg.preset, msg.volume, msg.kind);
-    sendResponse({ ok: true });
-  } catch (err) {
-    sendResponse({ ok: false, error: err && err.message });
-  }
-  return false;
+  synthesizeAlert(msg.preset, msg.volume, msg.kind).then(() => sendResponse({ok:true}), err => sendResponse({ok:false,error:err.message}));
+  return true;
 });

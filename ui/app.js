@@ -3012,7 +3012,7 @@ async function refreshChromeExtensionUI(forceSync = false) {
     const badge = el('chromeExtStatusBadge');
     if (badge) {
       if (info.ok && info.synced) {
-        badge.textContent = `v${info.version || '1.0.0'} Synced`;
+        badge.textContent = `v${info.installedVersion || info.version || '1.0.0'} Installed`;
         badge.className = 'status-cluster online';
       } else {
         badge.textContent = 'Unavailable';
@@ -3030,7 +3030,7 @@ async function refreshChromeExtensionUI(forceSync = false) {
     if (guideStatus) {
       if (info.ok && info.synced) {
         const fileNote = info.fileCount ? ` · ${info.fileCount} files` : '';
-        guideStatus.innerHTML = `<strong>Status:</strong> <span style="color:var(--green)">Synced v${escapeHtml(info.version || '1.0.0')}</span><span class="muted">${escapeHtml(fileNote)}</span>`;
+        guideStatus.innerHTML = `<strong>Status:</strong> <span style="color:var(--green)">Installed v${escapeHtml(info.installedVersion || info.version || '1.0.0')} (bundled v${escapeHtml(info.version || '1.0.0')})</span><span class="muted">${escapeHtml(fileNote)}</span>`;
       } else {
         guideStatus.innerHTML = `<strong>Status:</strong> <span style="color:var(--red)">${escapeHtml(info.error || 'Extension files not found')}</span>`;
       }

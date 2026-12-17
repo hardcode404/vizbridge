@@ -53,16 +53,17 @@
 
     // Snapshot current batch only so callbacks re-scheduled inside a callback wait for the next tick
     const rafBatch = Array.from(pendingRaf.entries());
-    pendingRaf.clear();
+
 
     const ricBatch = Array.from(pendingRic.entries());
-    pendingRic.clear();
+
 
     const ts = typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
       : Date.now();
 
-    for (const [, entry] of rafBatch) {
+    for (const [id, entry] of rafBatch) {
+      if (!pendingRaf.delete(id)) continue;
       if (entry.nativeId && nativeCancelRaf) {
         try { nativeCancelRaf(entry.nativeId); } catch (_err) {}
       }
@@ -73,14 +74,15 @@
       }
     }
 
-    for (const [, entry] of ricBatch) {
+    for (const [id, entry] of ricBatch) {
+      if (!pendingRic.delete(id)) continue;
       if (entry.nativeId && nativeCancelRic) {
         try { nativeCancelRic(entry.nativeId); } catch (_err) {}
       }
       try {
         entry.cb({
-          didTimeout: true,
-          timeRemaining: () => 12
+          didTimeout: Boolean(entry.timeoutAt && Date.now() >= entry.timeoutAt),
+          timeRemaining: () => Math.max(0, 12 - (performance.now() - ts))
         });
       } catch (err) {
         setTimeout(() => { throw err; }, 0);
@@ -104,7 +106,7 @@
 
   if (nativeRaf && nativeCancelRaf) {
     window.requestAnimationFrame = function vbRequestAnimationFrame(cb) {
-      if (typeof cb !== 'function' || !document.hidden) {
+      if (typeof cb !== 'function') {
         return nativeRaf(cb);
       }
 
@@ -137,12 +139,12 @@
 
   if (nativeRic && nativeCancelRic) {
     window.requestIdleCallback = function vbRequestIdleCallback(cb, opts) {
-      if (typeof cb !== 'function' || !document.hidden) {
+      if (typeof cb !== 'function') {
         return nativeRic(cb, opts);
       }
 
       const id = nextSyntheticId++;
-      const entry = { cb, nativeId: 0 };
+      const entry = { cb, nativeId: 0, timeoutAt: opts && Number.isFinite(opts.timeout) ? Date.now() + opts.timeout : 0 };
       pendingRic.set(id, entry);
 
       entry.nativeId = nativeRic((deadline) => {
@@ -171,6 +173,8 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       clearFlushTimer();
+    } else {
+      scheduleHiddenFlush();
     }
   });
 
